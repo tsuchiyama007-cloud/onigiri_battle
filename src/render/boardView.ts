@@ -36,6 +36,8 @@ export class BoardView {
   shake = 0;
   flash = 0;
   showGhost = true;
+  private vx = 0;
+  private lastPieceId = -1;
   showFaces = true;
 
   constructor(public board: Board) {}
@@ -95,6 +97,8 @@ export class BoardView {
   }
 
   update(dt: number) {
+    const a = this.board.active;
+    if (a) this.vx += (a.c - this.vx) * Math.min(1, dt * 28);
     for (const p of this.particles) {
       p.life += dt;
       p.vy += this.w * 14 * dt;
@@ -197,26 +201,43 @@ export class BoardView {
       const t = Math.min(1, a.t / a.dur);
       const e = t * t;
       const rr = a.from + (a.to - a.from) * e;
-      this.drawFalling(ctx, dpr, a.v, a.from, a.to, a.c, rr, e);
+      this.drawFalling(ctx, dpr, a.v, a.from, a.to, a.c, rr);
     }
 
-    // 操作中のペア
+    // 操作中のペア（着地後と同じ向きで、なめらかに落とす）
     if (b.active && b.phase === 'fall') {
-      const cells = b.activeCells();
-      const ft = b.flipT;
-      if (cells.length === 2 && cells[0].v === cells[1].v) {
-        this.drawBridge(ctx, cells[0].r, cells[0].c, cells[1].r, cells[1].c, cells[0].v);
+      if (b.pieceId !== this.lastPieceId) {
+        this.lastPieceId = b.pieceId;
+        this.vx = b.active.c;
       }
-      for (const cell of cells) {
-        const up = isUp(cell.r, cell.c);
-        if (ft < 1) {
-          const s = ft < 0.5 ? 1 - ft * 2 : ft * 2 - 1;
-          const orient = ft < 0.5 ? !up : up;
-          this.drawSpriteAt(ctx, dpr, cell.v, orient, this.centroid(cell.r, cell.c), 1, Math.max(0.45, s));
-        } else {
-          const pulse = cell.v === NORI ? 1 + Math.sin(time * 10) * 0.06 : 1;
-          this.drawSprite(ctx, dpr, cell.v, up, cell.r, cell.c, pulse, 1, 'normal');
-        }
+      const cells = b.activeCells();
+      const ghost = b.ghost();
+      const frac = b.fallFrac();
+      // ピースが止まる位置（いちばん先に着地するセル基準）の向きで描く → 落下中に形が変わらない
+      let d = 99;
+      for (let k = 0; k < cells.length; k++) d = Math.min(d, ghost[k].r - cells[k].r);
+      const pos = cells.map((cell) => {
+        const up = isUp(cell.r + d, cell.c);
+        return {
+          v: cell.v,
+          up,
+          x: (this.vx + cell.dc) * (this.w / 2) + this.w / 2,
+          y: (cell.r + frac) * this.cellH + centroidY(up, this.w),
+          r: cell.r + d,
+          c: cell.c,
+        };
+      });
+      for (const q of pos) {
+        const pulse = q.v === NORI ? 1 + Math.sin(time * 10) * 0.06 : 1;
+        this.drawSpriteAt(ctx, dpr, q.v, q.up, q, pulse, 1);
+      }
+      if (pos.length === 2 && pos[0].v === pos[1].v && pos[0].v !== NORI) {
+        // 同じ具のペアはつないで描く（盤面座標で描いてから実際の位置へずらす）
+        const ref = this.centroid(pos[0].r, pos[0].c);
+        ctx.save();
+        ctx.translate(pos[0].x - ref.x, pos[0].y - ref.y);
+        this.drawBridge(ctx, pos[0].r, pos[0].c, pos[1].r, pos[1].c, pos[0].v);
+        ctx.restore();
       }
     }
 
@@ -343,19 +364,38 @@ export class BoardView {
     ctx.restore();
   }
 
-  private drawFalling(ctx: CanvasRenderingContext2D, dpr: number, v: number, from: number, to: number, c: number, rr: number, e: number) {
-    const upTo = isUp(to, c);
-    const flips = Math.abs(Math.round(to - from)) % 2 === 1;
-    const pTo = this.centroid(to, c);
-    const pFrom = { x: pTo.x, y: rr * this.cellH + centroidY(upTo, this.w) };
-    let orient = upTo;
-    let s = 1;
-    if (flips) {
-      s = e < 0.5 ? 1 - e * 2 : e * 2 - 1;
-      orient = e < 0.5 ? !upTo : upTo;
-    }
-    const y = pFrom.y + (flips && orient !== upTo ? (centroidY(orient, this.w) - centroidY(upTo, this.w)) : 0);
-    this.drawSpriteAt(ctx, dpr, v, orient, { x: pTo.x, y }, 1, Math.max(0.3, s));
+  private drawFalling(ctx: CanvasRenderingContext2D, dpr: number, v: number, _from: number, to: number, c: number, rr: number) {
+    // 落ちている間は向きを変えない（チカチカさせない）。着地のバウンドで切りかわる
+    const up = isUp(Math.round(_from), c);
+    void to;
+    const x = this.centroid(to, c).x;
+    this.drawSpriteAt(ctx, dpr, v, up, { x, y: rr * this.cellH + centroidY(up, this.w) }, 1, 1);
+  }
+
+  /** 上下で先っぽどうしが接している時のつなぎ（くびれた橋） */
+  private drawTipBridge(ctx: CanvasRenderingContext2D, x: number, y: number, st: { base: string; dark: string; light: string }) {
+    const w = this.w;
+    const h = this.cellH;
+    const bw = w * 0.2;
+    const bh = h * 0.62;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(x - bw * 0.75, y - bh / 2);
+    ctx.quadraticCurveTo(x - bw * 0.2, y, x - bw * 0.75, y + bh / 2);
+    ctx.lineTo(x + bw * 0.75, y + bh / 2);
+    ctx.quadraticCurveTo(x + bw * 0.2, y, x + bw * 0.75, y - bh / 2);
+    ctx.closePath();
+    ctx.fillStyle = st.base;
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.5, w * 0.05);
+    ctx.strokeStyle = st.dark;
+    ctx.beginPath();
+    ctx.moveTo(x - bw * 0.75, y - bh * 0.32);
+    ctx.quadraticCurveTo(x - bw * 0.2, y, x - bw * 0.75, y + bh * 0.32);
+    ctx.moveTo(x + bw * 0.75, y - bh * 0.32);
+    ctx.quadraticCurveTo(x + bw * 0.2, y, x + bw * 0.75, y + bh * 0.32);
+    ctx.stroke();
+    ctx.restore();
   }
 
   /** 同じ具どうしが辺で接している時、すき間を埋めてつながって見せる */
@@ -367,6 +407,10 @@ export class BoardView {
     const v2 = triVerts(isUp(r2, c2), w).map(([x, y]) => [x + (c2 * w) / 2, y + r2 * h]);
     // 共有辺の2頂点
     const shared = v1.filter((a) => v2.some((b) => Math.abs(a[0] - b[0]) < 0.5 && Math.abs(a[1] - b[1]) < 0.5));
+    if (shared.length === 1 && r1 !== r2) {
+      this.drawTipBridge(ctx, shared[0][0], shared[0][1], st);
+      return;
+    }
     if (shared.length !== 2) return;
     const c1p = this.centroid(r1, c1);
     const c2p = this.centroid(r2, c2);

@@ -1,11 +1,11 @@
 // 三角グリッドの純粋ロジック（描画・時間に依存しない）
 //
 // 盤面は row/col で管理し、(row + col) が偶数なら ▲、奇数なら ▼。
-// 隣り合う三角形は「辺」で接している場合だけ繋がる（最大3方向）。
-//   ▲: 左・右・下   ▼: 左・右・上
+// つながり判定は「上下左右」の4方向（見た目どおり、すぐ隣ならつながる）。
+// 「にぎり」判定だけは三角形の3辺（▲: 左・右・下 / ▼: 左・右・上）を使う。
 
-export const COLS = 11;
-export const ROWS = 12;
+export const COLS = 9;
+export const ROWS = 11;
 export const EMPTY = -1;
 export const GARBAGE = 8; // こげごはん（おじゃま）
 export const NORI = 9; // のり（注文達成ごほうび）
@@ -25,8 +25,18 @@ export function newGrid(): Grid {
   return new Int8Array(ROWS * COLS).fill(EMPTY);
 }
 
-/** 辺で接している隣接セル（盤内のみ） */
+/** つながり判定用の隣接（上下左右・盤内のみ） */
 export function neighbors(r: number, c: number): number[] {
+  const out: number[] = [];
+  if (c > 0) out.push(idx(r, c - 1));
+  if (c < COLS - 1) out.push(idx(r, c + 1));
+  if (r > 0) out.push(idx(r - 1, c));
+  if (r < ROWS - 1) out.push(idx(r + 1, c));
+  return out;
+}
+
+/** 三角形の辺で接している隣接（最大3つ）。にぎり判定用 */
+export function edgeNeighbors(r: number, c: number): number[] {
   const out: number[] = [];
   if (c > 0) out.push(idx(r, c - 1));
   if (c < COLS - 1) out.push(idx(r, c + 1));
@@ -62,7 +72,7 @@ export function applyGravity(g: Grid): FallMove[] {
 }
 
 /** 同じ具が MATCH 個以上つながったグループ */
-export function findGroups(g: Grid): number[][] {
+export function findGroups(g: Grid, minSize = MATCH): number[][] {
   const seen = new Uint8Array(ROWS * COLS);
   const groups: number[][] = [];
   for (let i = 0; i < g.length; i++) {
@@ -81,7 +91,7 @@ export function findGroups(g: Grid): number[][] {
         }
       }
     }
-    if (group.length >= MATCH) groups.push(group);
+    if (group.length >= minSize) groups.push(group);
   }
   return groups;
 }
@@ -94,7 +104,7 @@ export function findNigiri(group: number[]): number[] {
   const set = new Set(group);
   const centers: number[] = [];
   for (const i of group) {
-    const ns = neighbors(rowOf(i), colOf(i));
+    const ns = edgeNeighbors(rowOf(i), colOf(i));
     if (ns.length === 3 && ns.every((n) => set.has(n))) centers.push(i);
   }
   return centers;
@@ -110,6 +120,7 @@ export interface ClearResult {
   flavors: number[];
   byFlavor: number[]; // 具ごとの消えた数
   nori: boolean;
+  special: boolean;
 }
 
 /** 消えた具に隣接するこげを集める（にぎりは周囲2マスまで） */
@@ -158,7 +169,7 @@ export function findClear(g: Grid): ClearResult | null {
       byFlavor[target] = cells.length - 1;
     }
     const garbage = collectGarbage(g, cells, [noriIdx]);
-    return { cells, garbage, nigiri: 0, nigiriCenters: [], flavors: target === EMPTY ? [] : [target], byFlavor, nori: true };
+    return { cells, garbage, nigiri: 0, nigiriCenters: [], flavors: target === EMPTY ? [] : [target], byFlavor, nori: true, special: false };
   }
   const groups = findGroups(g);
   if (!groups.length) return null;
@@ -173,7 +184,23 @@ export function findClear(g: Grid): ClearResult | null {
     byFlavor[f] += gr.length;
   }
   const garbage = collectGarbage(g, cells, centers);
-  return { cells, garbage, nigiri: centers.length, nigiriCenters: centers, flavors: [...flavors], byFlavor, nori: false };
+  return { cells, garbage, nigiri: centers.length, nigiriCenters: centers, flavors: [...flavors], byFlavor, nori: false, special: false };
+}
+
+/** 必殺技「ぜんぶにぎり」: 2つ以上つながった具と、こげをすべて消す */
+export function findSpecialClear(g: Grid): ClearResult {
+  const byFlavor = new Array(FLAVOR_COUNT).fill(0);
+  const cells: number[] = [];
+  const flavors = new Set<number>();
+  for (const gr of findGroups(g, 2)) {
+    cells.push(...gr);
+    const f = g[gr[0]];
+    flavors.add(f);
+    byFlavor[f] += gr.length;
+  }
+  const garbage: number[] = [];
+  for (let i = 0; i < g.length; i++) if (g[i] === GARBAGE) garbage.push(i);
+  return { cells, garbage, nigiri: 0, nigiriCenters: [], flavors: [...flavors], byFlavor, nori: false, special: true };
 }
 
 /** 得点と攻撃量（おじゃま数） */
@@ -184,6 +211,7 @@ export function scoreClear(res: ClearResult, chain: number): { score: number; at
   if (res.flavors.length >= 2) mult += 3 * (res.flavors.length - 1);
   mult += res.nigiri * 10;
   if (res.nori) mult += 4;
+  if (res.special) mult += 6;
   const score = n * 10 * Math.max(1, mult) + res.garbage.length * 5;
   const attack = Math.floor(score / 60);
   return { score, attack };

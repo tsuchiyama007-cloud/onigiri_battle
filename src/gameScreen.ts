@@ -1,7 +1,8 @@
-import { Board, GameEvent, Piece } from './game/board';
+import { Board, GameEvent, Piece, GAUGE_MAX } from './game/board';
 import { AiDriver, Difficulty } from './game/ai';
-import { makeRng, rowOf, colOf, NORI, GARBAGE } from './game/core';
+import { makeRng, rowOf, colOf, NORI, GARBAGE, ROWS, COLS } from './game/core';
 import { BoardView } from './render/boardView';
+import { Raccoon } from './render/raccoon';
 import { FLAVORS, SQ3, getSprite } from './render/sprites';
 import { sound, vibrate } from './audio';
 
@@ -55,6 +56,13 @@ export class GameScreen {
   private dangerBeep = 0;
   private banner: { text: string; t: number; color: string } | null = null;
 
+  private gaugeRect = { x: 0, y: 0, w: 0, h: 0 };
+  private raccoon = new Raccoon();
+  private lastPieceId = -1;
+  private flightFrom = { x: 0, y: 0 };
+  private raccoonPos = { x: 0, y: 0, s: 0 };
+  flavorCount = 3;
+  onFlavors: (n: number) => void = () => {};
   onEnd: (r: MatchResult) => void = () => {};
   onPauseRequest: () => void = () => {};
 
@@ -75,6 +83,7 @@ export class GameScreen {
       this.cpu.onEvent = (e) => this.handle(e, this.cpu!, this.cv!, false);
       this.ai = new AiDriver(this.cpu, difficulty, makeRng(seed ^ 0xabcdef));
     }
+    this.applyFlavorCount(true);
     this.resize();
   }
 
@@ -113,6 +122,24 @@ export class GameScreen {
     return this.paused;
   }
 
+  /** レベルに応じた具の種類数 */
+  private targetFlavors(): number {
+    if (this.mode === 'solo') return this.level <= 5 ? 3 : this.level <= 10 ? 4 : 5;
+    const base = { easy: 3, normal: 4, hard: 5 }[this.difficulty];
+    return Math.min(5, base + (this.level >= 5 ? 1 : 0) + (this.level >= 9 ? 1 : 0));
+  }
+
+  private applyFlavorCount(initial = false) {
+    const n = this.targetFlavors();
+    if (n === this.flavorCount && !initial) return;
+    const added = n > this.flavorCount && !initial;
+    this.flavorCount = n;
+    this.player.flavorCount = n;
+    if (this.cpu) this.cpu.flavorCount = n;
+    this.onFlavors(n);
+    if (added) this.banner = { text: `新しい具「${FLAVORS[n - 1].name}」登場！`, t: 0, color: FLAVORS[n - 1].dark };
+  }
+
   // ---------- レイアウト ----------
   resize() {
     const dpr = Math.min(3, window.devicePixelRatio || 1);
@@ -124,23 +151,38 @@ export class GameScreen {
     this.canvas.height = Math.round(rect.height * dpr);
     const top = 56; // HTML のトップバー分
     const bottom = 10;
-    const AW = this.cw - 16;
+    const cols = (COLS + 1) / 2; // 盤面の幅（三角の一辺何個分か）
+    const gw = Math.max(18, Math.min(28, this.cw * 0.06));
+    const side = gw + 30; // 左のゲージぶんの余白
+    const AW = this.cw - side * 2;
     const AH = this.ch - top - bottom;
-    // 盤面の幅 6w、高さ 12*0.866w ≈ 10.39w、ヘッダー 3.4w
-    const w = Math.floor(Math.min(AW / 6.4, AH / (ROWS_H + 3.9)) * 2) / 2;
-    const bw = 6 * w;
-    const x = (this.cw - bw) / 2;
-    this.hdr = { x, y: top, w: bw, h: w * 3.2 };
-    const by = top + w * 3.2 + w * 0.65;
+    const HDR = 3.45; // ヘッダー＋スコア行＋おじゃま予告
+    const w = Math.floor(Math.min(AW / cols, AH / (ROWS * SQ3 + HDR)) * 2) / 2;
+    const bw = cols * w;
+    const x = Math.max(side, (this.cw - bw) / 2);
+    this.hdr = { x, y: top, w: bw, h: w * 2.4 };
+    const by = top + w * HDR;
     this.pv.layout(x, by, w);
+    this.gaugeRect = { x: x - gw - 24, y: by + w * 0.3, w: gw, h: ROWS * SQ3 * w - w * 0.9 };
     if (this.cv) {
-      const mw = Math.floor(w * 0.3 * 2) / 2;
-      this.cv.layout(x + bw - mw * 6 - w * 0.05, top + w * 0.12, mw);
+      const mw = Math.floor(w * 0.22 * 4) / 4;
+      this.cv.layout(x + bw - mw * cols - w * 0.04, top + w * 0.02, mw);
     }
   }
 
+  /** 必殺ゲージを押したか */
+  hitSpecial(px: number, py: number): boolean {
+    const g = this.gaugeRect;
+    const pad = 16;
+    if (px >= g.x - pad && px <= g.x + g.w + pad && py >= g.y - pad && py <= g.y + g.h + pad) {
+      this.input('special');
+      return true;
+    }
+    return false;
+  }
+
   // ---------- 入力 ----------
-  input(action: 'left' | 'right' | 'swap' | 'hard' | 'softOn' | 'softOff') {
+  input(action: 'left' | 'right' | 'rotR' | 'rotL' | 'hard' | 'softOn' | 'softOff' | 'special') {
     if (this.paused || this.ended) return;
     sound.unlock();
     const b = this.player;
@@ -151,8 +193,14 @@ export class GameScreen {
       case 'right':
         b.move(1);
         break;
-      case 'swap':
-        b.swap();
+      case 'rotR':
+        b.rotate(1);
+        break;
+      case 'rotL':
+        b.rotate(-1);
+        break;
+      case 'special':
+        b.special();
         break;
       case 'hard':
         b.hardDrop();
@@ -183,8 +231,25 @@ export class GameScreen {
       case 'move':
         if (isPlayer) sound.se('move');
         break;
-      case 'swap':
+      case 'rotate':
         if (isPlayer) sound.se('swap');
+        break;
+      case 'gaugeFull':
+        if (isPlayer) {
+          sound.se('order');
+          v.popup('ひっさつ OK!', 2, 4, '#ff3fa4', 0.8);
+        }
+        break;
+      case 'special':
+        if (isPlayer) this.raccoon.cheer();
+        v.flash = 1.2;
+        v.shake = 1;
+        v.popup('ぜんぶにぎり!!', 4, 4, '#ff3fa4', 1.25, 'となりあう2つ＋こげを全部消す');
+        if (isPlayer) {
+          sound.se('nori');
+          sound.clear(6, true);
+          vibrate([30, 40, 60]);
+        } else sound.se('nori');
         break;
       case 'lock':
         if (isPlayer) {
@@ -222,6 +287,7 @@ export class GameScreen {
           v.shake = Math.max(v.shake, Math.min(1, 0.2 + e.chain * 0.15));
         }
         v.popup(`+${e.score}`, rr + 1, cc, '#7a4a2a', 0.55);
+        if (isPlayer && (e.chain >= 3 || res.nigiri > 0 || res.nori)) this.raccoon.cheer();
         if (isPlayer || !this.cv) {
           sound.clear(e.chain, res.nigiri > 0);
           vibrate(res.nigiri ? [20, 30, 40] : 15 + e.chain * 5);
@@ -303,6 +369,7 @@ export class GameScreen {
     if (this.level !== prevLevel) {
       sound.setTempo(128 + this.level * 3);
       if (this.mode === 'solo') this.banner = { text: `レベル ${this.level}`, t: 0, color: '#2e8bf0' };
+      this.applyFlavorCount();
     }
     const interval = Math.max(0.06, 0.72 * Math.pow(0.86, this.level - 1));
     p.fallInterval = interval;
@@ -329,6 +396,18 @@ export class GameScreen {
         });
       }
     }
+    // アライグマ
+    if (p.pieceId !== this.lastPieceId) {
+      if (this.lastPieceId >= 0 && !this.ended) {
+        const r = this.raccoonPos;
+        this.flightFrom = this.raccoon.handsPos(r.x, r.y, r.s);
+        this.raccoon.toss();
+      }
+      this.lastPieceId = p.pieceId;
+    }
+    this.raccoon.danger = this.ended ? 0 : p.danger();
+    this.raccoon.level = this.level;
+    if (!this.paused) this.raccoon.update(dt);
     this.pv.update(dt);
     this.cv?.update(dt);
     for (const s of this.shots) {
@@ -371,7 +450,7 @@ export class GameScreen {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'alphabetic';
       ctx.fillStyle = this.cpu.pending > 0 ? '#c0392b' : '#c0703f';
-      ctx.fillText(this.cpu.pending > 0 ? `おじゃま ${this.cpu.pending}` : label, this.cv.x + this.cv.width / 2, this.cv.y + this.cv.height + w * 0.42);
+      ctx.fillText(this.cpu.pending > 0 ? `おじゃま ${this.cpu.pending}` : label, this.cv.x + this.cv.width / 2, this.cv.y + this.cv.height + w * 0.3);
       if (this.cpu.dead) {
         ctx.fillStyle = 'rgba(255,255,255,0.6)';
         ctx.fillRect(this.cv.x, this.cv.y, this.cv.width, this.cv.height);
@@ -453,84 +532,208 @@ export class GameScreen {
     const w = this.pv.w;
     const { x, y } = this.hdr;
     const p = this.player;
+    const nh = w * 2.4;
     ctx.textBaseline = 'alphabetic';
-
-    // NEXT
-    const nx = x;
-    const nw = w * 1.75;
-    const nh = w * 2.45;
-    this.roundBox(ctx, nx, y, nw, nh, w * 0.25, '#ffffff', '#f0c9a8');
-    ctx.fillStyle = '#c0703f';
-    ctx.font = `800 ${w * 0.28}px ${FONT}`;
     ctx.textAlign = 'center';
-    ctx.fillText('つぎ', nx + nw / 2, y + w * 0.36);
-    const pw = w * 0.85;
-    if (p.queue[0]) this.drawPiece(ctx, p.queue[0], nx + (nw - pw * 1.5) / 2, y + w * 0.5, pw);
-    const pw2 = w * 0.55;
-    if (p.queue[1]) {
-      ctx.globalAlpha = 0.65;
-      this.drawPiece(ctx, p.queue[1], nx + (nw - pw2 * 1.5) / 2, y + w * 1.55, pw2);
-      ctx.globalAlpha = 1;
+
+    // つぎ（アライグマの屋台）
+    const nx = x;
+    const nw = w * 2.45;
+    this.roundBox(ctx, nx, y, nw, nh, w * 0.22, '#ffffff', '#f0c9a8');
+    const slotCx = nx + w * 1.78;
+    ctx.fillStyle = '#c0703f';
+    ctx.font = `800 ${w * 0.26}px ${FONT}`;
+    ctx.fillText('つぎ', slotCx, y + w * 0.32);
+    const pw = w * 0.72;
+    const slot = { x: slotCx - pw * 0.75, y: y + w * 0.62 };
+    // 置き台（おぼん）
+    ctx.fillStyle = '#e9c9a6';
+    ctx.beginPath();
+    ctx.roundRect(slotCx - w * 0.62, slot.y + pw * 0.866 + w * 0.02, w * 1.24, w * 0.12, w * 0.06);
+    ctx.fill();
+    const rc = this.raccoon;
+    const S = w * 1.95;
+    const rx0 = nx + w * 0.62;
+    const ry0 = y + nh - w * 0.1;
+    this.raccoonPos = { x: rx0, y: ry0, s: S };
+    if (p.queue[0]) {
+      if (rc.mood === 'toss' && rc.tossK < 0.55) {
+        const f = rc.tossK / 0.55;
+        const e = 1 - (1 - f) * (1 - f);
+        const sc = 0.6 + 0.4 * e;
+        const px = this.flightFrom.x + (slot.x + pw * 0.75 - this.flightFrom.x) * e;
+        const py = this.flightFrom.y + (slot.y + pw * 0.43 - this.flightFrom.y) * e - Math.sin(f * Math.PI) * w * 0.45;
+        this.drawPiece(ctx, p.queue[0], px - pw * sc * 0.75, py - pw * sc * 0.43, pw * sc);
+      } else {
+        const land = rc.mood === 'toss' ? Math.min(1, (rc.tossK - 0.55) / 0.2) : 1;
+        const bounce = 1 + Math.sin(land * Math.PI) * 0.12;
+        ctx.save();
+        ctx.translate(slot.x + pw * 0.75, slot.y + pw * 0.86);
+        ctx.scale(bounce, 2 - bounce);
+        this.drawPiece(ctx, p.queue[0], -pw * 0.75, -pw * 0.86, pw);
+        ctx.restore();
+      }
     }
+    // アライグマ（手には「つぎのつぎ」）
+    const held = p.queue[1];
+    rc.draw(ctx, rx0, ry0, S, held ? (cx, cy, size, sx, sy, rot) => {
+      const hp = size * 0.78;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(rot);
+      ctx.scale(sx, sy);
+      this.drawPiece(ctx, held, -hp * 0.75, -hp * 0.43, hp);
+      ctx.restore();
+    } : undefined);
 
     // 注文チケット
-    const ox = nx + nw + w * 0.15;
-    const ow = this.cv ? w * 2.05 : w * 2.3;
-    const oh = nh;
-    this.roundBox(ctx, ox, y, ow, oh, w * 0.25, '#fffbe8', '#e6c46a');
+    const ox = nx + nw + w * 0.1;
+    const rightW = this.cv ? this.cv.width + w * 0.08 : w * 1.2;
+    const ow = x + this.hdr.w - rightW - w * 0.1 - ox;
+    this.roundBox(ctx, ox, y, ow, nh, w * 0.22, '#fffbe8', '#e6c46a');
     ctx.fillStyle = '#a0741a';
-    ctx.font = `800 ${w * 0.28}px ${FONT}`;
-    ctx.fillText('ご注文', ox + ow / 2, y + w * 0.36);
+    ctx.font = `800 ${w * 0.26}px ${FONT}`;
+    ctx.fillText('ご注文', ox + ow / 2, y + w * 0.32);
     const o = p.order;
-    const sw = w * 0.8;
+    const sw = w * 0.75;
     const sp = getSprite(o.flavor, true, sw, this.dpr);
-    ctx.drawImage(sp.canvas, ox + ow / 2 - sw / 2 - sp.pad, y + w * 0.5 - sp.pad, sp.canvas.width / this.dpr, sp.canvas.height / this.dpr);
+    ctx.drawImage(sp.canvas, ox + ow / 2 - sw / 2 - sp.pad, y + w * 0.42 - sp.pad, sp.canvas.width / this.dpr, sp.canvas.height / this.dpr);
     ctx.fillStyle = '#5a3a2a';
-    ctx.font = `900 ${w * 0.3}px ${FONT}`;
-    ctx.fillText(`${FLAVORS[o.flavor].name}`, ox + ow / 2, y + w * 1.55);
-    // 進捗バー
-    const bx = ox + w * 0.2;
-    const bw2 = ow - w * 0.4;
-    const by = y + w * 1.75;
-    this.roundBox(ctx, bx, by, bw2, w * 0.24, w * 0.12, '#f3e3b5');
+    this.fitFont(ctx, FLAVORS[o.flavor].name, ow - 8, w * 0.28, 900);
+    ctx.fillText(`${FLAVORS[o.flavor].name}`, ox + ow / 2, y + w * 1.4);
+    const bx = ox + w * 0.15;
+    const bw2 = ow - w * 0.3;
+    const by = y + w * 1.58;
+    this.roundBox(ctx, bx, by, bw2, w * 0.22, w * 0.11, '#f3e3b5');
     const k = o.have / o.need;
-    if (k > 0) this.roundBox(ctx, bx, by, Math.max(w * 0.24, bw2 * k), w * 0.24, w * 0.12, FLAVORS[o.flavor].base);
-    ctx.font = `800 ${w * 0.22}px ${FONT}`;
+    if (k > 0) this.roundBox(ctx, bx, by, Math.max(w * 0.22, bw2 * k), w * 0.22, w * 0.11, FLAVORS[o.flavor].base);
     ctx.fillStyle = '#7a5a2a';
-    ctx.fillText(`あと ${o.need - o.have}こ`, ox + ow / 2, by + w * 0.55);
+    const rest = `あと ${o.need - o.have}こ`;
+    this.fitFont(ctx, rest, ow - 8, w * 0.22, 800);
+    ctx.fillText(rest, ox + ow / 2, by + w * 0.52);
 
-    // 右側：CPU か スコア情報
+    // 右側：ひとりモードはレベル
     if (!this.cv) {
-      const rx = ox + ow + w * 0.15;
-      const rw = x + this.hdr.w - rx;
-      this.roundBox(ctx, rx, y, rw, nh, w * 0.25, '#ffffff', '#f0c9a8');
+      const rx = x + this.hdr.w - rightW;
+      const rw = rightW;
+      this.roundBox(ctx, rx, y, rw, nh, w * 0.22, '#ffffff', '#f0c9a8');
       ctx.fillStyle = '#c0703f';
-      ctx.font = `800 ${w * 0.26}px ${FONT}`;
-      ctx.fillText('レベル', rx + rw / 2, y + w * 0.36);
+      ctx.font = `800 ${w * 0.24}px ${FONT}`;
+      ctx.fillText('レベル', rx + rw / 2, y + w * 0.32);
       ctx.fillStyle = '#2e8bf0';
-      ctx.font = `900 ${w * 0.7}px ${FONT}`;
-      ctx.fillText(`${this.level}`, rx + rw / 2, y + w * 1.08);
+      ctx.font = `900 ${w * 0.62}px ${FONT}`;
+      ctx.fillText(`${this.level}`, rx + rw / 2, y + w * 0.98);
       ctx.fillStyle = '#c0703f';
-      ctx.font = `800 ${w * 0.22}px ${FONT}`;
-      ctx.fillText(`さいだい ${p.maxChain}れんさ`, rx + rw / 2, y + w * 1.6);
-      ctx.fillText(`にぎり ${p.nigiriCount}`, rx + rw / 2, y + w * 1.95);
-      ctx.fillText(`注文 ${p.ordersDone}`, rx + rw / 2, y + w * 2.3);
+      const lines = [`最大連鎖 ${p.maxChain}`, `にぎり ${p.nigiriCount}`, `注文 ${p.ordersDone}`];
+      let fs = w * 0.2;
+      ctx.font = `800 ${fs}px ${FONT}`;
+      const widest = Math.max(...lines.map((t) => ctx.measureText(t).width));
+      if (widest > rw - 8) fs *= (rw - 8) / widest;
+      ctx.font = `800 ${fs}px ${FONT}`;
+      lines.forEach((t, i) => ctx.fillText(t, rx + rw / 2, y + w * (1.45 + i * 0.32)));
     }
 
     // スコア行
-    const sy = y + nh + w * 0.5;
+    const sy = y + nh + w * 0.42;
     ctx.textAlign = 'left';
-    ctx.font = `900 ${w * 0.36}px ${FONT}`;
+    ctx.font = `800 ${w * 0.2}px ${FONT}`;
+    ctx.fillStyle = '#c0703f';
+    ctx.fillText('スコア', x + w * 0.05, sy);
+    const lw = ctx.measureText('スコア').width;
+    ctx.font = `900 ${w * 0.34}px ${FONT}`;
     ctx.fillStyle = '#5a3a2a';
-    ctx.fillText(`${p.score.toLocaleString()}`, x + w * 0.1, sy);
+    ctx.fillText(`${p.score.toLocaleString()}`, x + w * 0.05 + lw + w * 0.1, sy);
     ctx.textAlign = 'right';
-    ctx.font = `800 ${w * 0.26}px ${FONT}`;
+    ctx.font = `800 ${w * 0.24}px ${FONT}`;
     ctx.fillStyle = '#c0703f';
     const mm = Math.floor(this.time / 60);
     const ss = Math.floor(this.time % 60)
       .toString()
       .padStart(2, '0');
-    ctx.fillText(this.mode === 'cpu' ? `Lv${this.level}  ${mm}:${ss}` : `${mm}:${ss}`, (this.cv ? ox + ow : x + this.hdr.w - w * 0.1), sy);
+    ctx.fillText(this.mode === 'cpu' ? `Lv${this.level}  ${mm}:${ss}` : `${mm}:${ss}`, this.cv ? ox + ow : x + this.hdr.w - w * 0.05, sy);
+
+    this.drawGauge(ctx);
+
+    // 操作ヒント（はじめの数秒だけ、盤面のすぐ上にうっすら）
+    if (this.time < 7 && !this.ended) {
+      const a = this.time < 5.5 ? 0.6 : 0.6 * (1 - (this.time - 5.5) / 1.5);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, a);
+      ctx.textAlign = 'center';
+      let fs = w * 0.2;
+      const text = 'ドラッグ＝移動　タップ＝回転　下にはらう＝落とす';
+      ctx.font = `800 ${fs}px ${FONT}`;
+      const tw = ctx.measureText(text).width;
+      if (tw > this.pv.width - 8) fs *= (this.pv.width - 8) / tw;
+      ctx.font = `800 ${fs}px ${FONT}`;
+      ctx.fillStyle = '#7a4a2a';
+      ctx.fillText(text, this.pv.x + this.pv.width / 2, this.pv.y - w * 0.3);
+      ctx.restore();
+    }
+  }
+
+  private fitFont(ctx: CanvasRenderingContext2D, text: string, maxW: number, size: number, weight: number) {
+    ctx.font = `${weight} ${size}px ${FONT}`;
+    const tw = ctx.measureText(text).width;
+    if (tw > maxW) ctx.font = `${weight} ${(size * maxW) / tw}px ${FONT}`;
+  }
+
+  /** 必殺ゲージ（盤面の左） */
+  private drawGauge(ctx: CanvasRenderingContext2D) {
+    const g = this.gaugeRect;
+    const p = this.player;
+    const k = Math.min(1, p.gauge / GAUGE_MAX);
+    const full = k >= 1;
+    const r = g.w / 2;
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(g.x, g.y, g.w, g.h, r);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = full ? '#ff3fa4' : '#f0c9a8';
+    ctx.stroke();
+    if (k > 0) {
+      const fh = Math.max(g.w, (g.h - 4) * k);
+      ctx.beginPath();
+      ctx.roundRect(g.x + 2, g.y + g.h - 2 - fh, g.w - 4, fh, r - 2);
+      const grad = ctx.createLinearGradient(0, g.y + g.h, 0, g.y);
+      grad.addColorStop(0, '#ff8a1f');
+      grad.addColorStop(1, '#ff3fa4');
+      ctx.fillStyle = grad;
+      if (full) ctx.globalAlpha = 0.75 + 0.25 * Math.sin(this.time * 8);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    // 縦書きラベル（「ー」は縦棒になるよう回転）
+    ctx.fillStyle = full ? '#ffffff' : '#c0703f';
+    ctx.font = `900 ${g.w * 0.58}px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const label = full ? 'ひっさつ' : 'ひっさつゲージ';
+    const step = g.w * 0.68;
+    const sy = g.y + g.h / 2 - ((label.length - 1) * step) / 2;
+    const ch = (t: string, cx: number, cy: number, stroke: boolean) => {
+      ctx.save();
+      ctx.translate(cx, cy);
+      if (t === 'ー') ctx.rotate(Math.PI / 2);
+      if (stroke) ctx.strokeText(t, 0, 0);
+      else ctx.fillText(t, 0, 0);
+      ctx.restore();
+    };
+    // オレンジのゲージの上でも読めるよう、白いふちどりを付ける
+    ctx.strokeStyle = full ? '#c2185b' : '#ffffff';
+    ctx.lineWidth = full ? 3 : 4;
+    for (let i = 0; i < label.length; i++) ch(label[i], g.x + g.w / 2, sy + i * step, true);
+    ctx.fillStyle = full ? '#ffffff' : '#7a3a12';
+    for (let i = 0; i < label.length; i++) ch(label[i], g.x + g.w / 2, sy + i * step, false);
+    if (full) {
+      ctx.font = `800 ${g.w * 0.42}px ${FONT}`;
+      ctx.fillStyle = '#ff3fa4';
+      ctx.fillText('タップ', g.x + g.w / 2, g.y + g.h + g.w * 0.6);
+    }
+    ctx.restore();
+    ctx.textBaseline = 'alphabetic';
   }
 
   /** おじゃま予告（盤面の上） */
@@ -563,4 +766,3 @@ export class GameScreen {
   }
 }
 
-const ROWS_H = 12 * SQ3;

@@ -13,7 +13,7 @@ export const FLAVORS: FlavorStyle[] = [
   { name: '鮭', base: '#ff8a1f', light: '#ffc07a', dark: '#9a4300' },
   { name: 'たくあん', base: '#ffd21a', light: '#fff09a', dark: '#946f00' },
   { name: '高菜', base: '#3cc35a', light: '#9cf0a8', dark: '#156b2a' },
-  { name: 'ゆかり', base: '#9b5cf0', light: '#d3b3ff', dark: '#4b1f8f' },
+  { name: '昆布', base: '#3b7be8', light: '#9cc2ff', dark: '#173f8a' },
 ];
 export const GARBAGE_STYLE: FlavorStyle = { name: 'こげ', base: '#7a6658', light: '#a3907f', dark: '#3a2c23' };
 export const NORI_STYLE: FlavorStyle = { name: 'のり', base: '#1f3a2c', light: '#3e6b52', dark: '#0b1610' };
@@ -152,7 +152,7 @@ function face(ctx: CanvasRenderingContext2D, v: number, cx: number, cy: number, 
       ctx.lineTo(cx + s * 0.16, my);
       ctx.stroke();
       break;
-    case 4: // ゆかり: ねむねむ ω
+    case 4: // 昆布: ねむねむ ω
       ctx.beginPath();
       ctx.moveTo(cx - ex - s * 0.15, ey + s * 0.02);
       ctx.lineTo(cx - ex + s * 0.15, ey + s * 0.02);
@@ -216,7 +216,7 @@ export function getSprite(v: number, up: boolean, w: number, dpr: number, varian
   const st = styleOf(v);
   const gap = Math.max(1, w * 0.035);
   const vs = insetVerts(triVerts(up, w), gap);
-  const radius = w * 0.14;
+  const radius = w * 0.1;
   const path = new Path2D();
   roundedTriPath(path, vs, radius);
   const lw = Math.max(1.5, w * 0.055);

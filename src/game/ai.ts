@@ -1,44 +1,57 @@
 import { COLS, ROWS, EMPTY, Grid, idx, neighbors, isFlavor, resolveAll, columnHeight, NORI, rowOf, colOf, isUp } from './core';
+import { SPAWN_C, ROT_OFFS } from './board';
 import type { Board, Piece } from './board';
 
 export type Difficulty = 'easy' | 'normal' | 'hard';
 
 interface Plan {
-  c: number;
-  swap: boolean;
+  c: number; // 軸の列
+  rot: number;
   value: number;
 }
 
 const SETTINGS: Record<Difficulty, { think: number; step: number; noise: number; ply2: boolean; hard: boolean; patience: number }> = {
   easy: { think: 0.65, step: 0.22, noise: 35, ply2: false, hard: false, patience: 0.3 },
   normal: { think: 0.35, step: 0.11, noise: 10, ply2: false, hard: false, patience: 0.8 },
-  hard: { think: 0.18, step: 0.07, noise: 2, ply2: true, hard: true, patience: 1 },
+  hard: { think: 0.25, step: 0.09, noise: 2, ply2: true, hard: true, patience: 1 },
 };
 
-function place(g: Grid, piece: Piece, c: number, swap: boolean): Grid | null {
+/** 置いた時の (列, 行オフセット, 具) を返す */
+function cellsOf(piece: Piece, c: number, rot: number): { c: number; dr: number; v: number }[] {
+  if (piece.kind === 'nori') return [{ c, dr: 0, v: NORI }];
+  const [dr, dc] = ROT_OFFS[rot];
+  return [
+    { c, dr: 0, v: piece.a },
+    { c: c + dc, dr, v: piece.b },
+  ];
+}
+
+function place(g: Grid, piece: Piece, c: number, rot: number): Grid | null {
   const out = g.slice() as Grid;
-  const cells =
-    piece.kind === 'nori'
-      ? [{ c, v: NORI }]
-      : [
-          { c, v: swap ? piece.b : piece.a },
-          { c: c + 1, v: swap ? piece.a : piece.b },
-        ];
+  const cells = cellsOf(piece, c, rot);
+  const minDr = Math.min(...cells.map((x) => x.dr));
   for (const cell of cells) {
     if (cell.c < 0 || cell.c >= COLS) return null;
-    if (out[idx(0, cell.c)] !== EMPTY) return null;
-    out[idx(0, cell.c)] = cell.v;
+    const r = cell.dr - minDr; // 0 or 1
+    if (out[idx(r, cell.c)] !== EMPTY) return null;
+    out[idx(r, cell.c)] = cell.v;
   }
   return out;
 }
 
-function reachable(g: Grid, piece: Piece, target: number): boolean {
-  const width = piece.kind === 'nori' ? 1 : 2;
-  const from = 5;
-  const lo = Math.min(from, target);
-  const hi = Math.max(from, target) + width - 1;
-  for (let c = lo; c <= hi; c++) if (g[idx(0, c)] !== EMPTY || g[idx(1, c)] !== EMPTY) return false;
+function reachable(g: Grid, piece: Piece, c: number, rot: number): boolean {
+  const cols = cellsOf(piece, c, rot).map((x) => x.c);
+  const lo = Math.min(SPAWN_C, ...cols);
+  const hi = Math.max(SPAWN_C + 1, ...cols);
+  for (let cc = lo; cc <= hi; cc++) if (g[idx(0, cc)] !== EMPTY || g[idx(1, cc)] !== EMPTY) return false;
   return true;
+}
+
+function placements(piece: Piece): [number, number][] {
+  const out: [number, number][] = [];
+  const rots = piece.kind === 'nori' ? [0] : piece.a === piece.b ? [0, 1] : [0, 1, 2, 3];
+  for (const rot of rots) for (let c = 0; c < COLS; c++) out.push([c, rot]);
+  return out;
 }
 
 /** 盤面の「伸びしろ」評価 */
@@ -81,35 +94,31 @@ export function bestPlans(board: Board, diff: Difficulty, rand: () => number): P
   const piece: Piece = { kind: cur.kind, a: cur.a, b: cur.b };
   const next = board.queue[0];
   const plans: Plan[] = [];
-  const maxC = piece.kind === 'nori' ? COLS - 1 : COLS - 2;
   const danger = board.danger();
-  for (let c = 0; c <= maxC; c++) {
-    for (const swap of piece.kind === 'pair' && piece.a !== piece.b ? [false, true] : [false]) {
-      if (!reachable(board.grid, piece, c)) continue;
-      const g = place(board.grid, piece, c, swap);
-      if (!g) continue;
-      const sim = resolveAll(g);
-      // 危ない時ほど即消しを重視、余裕がある時は大きい攻撃を狙う
-      const atk = sim.attack;
-      let value = atk >= 4 || danger > 0.3 ? atk * 60 + sim.chain * 40 : atk * 30 * (1 - st.patience * 0.5) + sim.cleared * 4;
-      value += sim.nigiri * 50;
-      value += evaluate(sim.grid, st.patience);
-      if (st.ply2 && next) {
-        let best = -1e9;
-        const maxN = next.kind === 'nori' ? COLS - 1 : COLS - 2;
-        for (let c2 = 0; c2 <= maxN; c2++)
-          for (const s2 of [false, true]) {
-            const g2 = place(sim.grid, next, c2, s2);
-            if (!g2) continue;
-            const sim2 = resolveAll(g2);
-            const v2 = sim2.attack * 50 + sim2.nigiri * 40 + evaluate(sim2.grid, st.patience);
-            if (v2 > best) best = v2;
-          }
-        if (best > -1e9) value += best * 0.6;
+  for (const [c, rot] of placements(piece)) {
+    if (!reachable(board.grid, piece, c, rot)) continue;
+    const g = place(board.grid, piece, c, rot);
+    if (!g) continue;
+    const sim = resolveAll(g);
+    // 危ない時ほど即消しを重視、余裕がある時は大きい攻撃を狙う
+    const atk = sim.attack;
+    let value = atk >= 4 || danger > 0.3 ? atk * 60 + sim.chain * 40 : atk * 30 * (1 - st.patience * 0.5) + sim.cleared * 4;
+    value += sim.nigiri * 50;
+    value += evaluate(sim.grid, st.patience);
+    if (st.ply2 && next) {
+      let best = -1e9;
+      for (const [c2, r2] of placements(next)) {
+        if (r2 >= 2) continue; // 先読みは半分だけ（速度優先）
+        const g2 = place(sim.grid, next, c2, r2);
+        if (!g2) continue;
+        const sim2 = resolveAll(g2);
+        const v2 = sim2.attack * 50 + sim2.nigiri * 40 + evaluate(sim2.grid, st.patience);
+        if (v2 > best) best = v2;
       }
-      value += (rand() - 0.5) * st.noise * 2;
-      plans.push({ c, swap, value });
+      if (best > -1e9) value += best * 0.6;
     }
+    value += (rand() - 0.5) * st.noise * 2;
+    plans.push({ c, rot, value });
   }
   plans.sort((a, b) => b.value - a.value);
   return plans;
@@ -120,6 +129,7 @@ export class AiDriver {
   private plan: Plan | null = null;
   private timer = 0;
   private lastActive: unknown = null;
+  private rotTries = 0;
   constructor(private board: Board, public diff: Difficulty, private rand: () => number) {}
 
   update(dt: number) {
@@ -131,6 +141,10 @@ export class AiDriver {
       return;
     }
     const st = SETTINGS[this.diff];
+    if (b.gaugeFull && (b.danger() > 0 || this.rand() < dt * (this.diff === 'easy' ? 0.15 : 0.4))) {
+      b.special();
+      return;
+    }
     if (this.lastActive !== b.queue[0]) {
       // 新しいピース
       this.lastActive = b.queue[0];
@@ -142,15 +156,16 @@ export class AiDriver {
     if (!this.plan && this.timer >= 0) {
       const plans = bestPlans(b, this.diff, this.rand);
       if (this.diff === 'easy' && plans.length > 3 && this.rand() < 0.35) this.plan = plans[Math.floor(this.rand() * 3)];
-      else this.plan = plans[0] ?? { c: b.active.c, swap: false, value: 0 };
+      else this.plan = plans[0] ?? { c: b.active.c, rot: b.active.rot, value: 0 };
+      this.rotTries = 0;
     }
     if (!this.plan) return;
     while (this.timer >= st.step) {
       this.timer -= st.step;
       const p = b.active!;
-      if (this.plan.swap) {
-        b.swap();
-        this.plan.swap = false;
+      if (p.kind === 'pair' && p.rot !== this.plan.rot && this.rotTries < 4) {
+        b.rotate(((this.plan.rot - p.rot + 4) & 3) === 3 ? -1 : 1);
+        this.rotTries++;
       } else if (p.c !== this.plan.c) {
         if (!b.move(Math.sign(this.plan.c - p.c))) this.plan.c = p.c;
       } else {

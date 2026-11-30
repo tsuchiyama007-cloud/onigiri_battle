@@ -10,6 +10,7 @@ import {
   newGrid,
   applyGravity,
   findClear,
+  findSpecialClear,
   scoreClear,
   ClearResult,
   FallMove,
@@ -23,9 +24,14 @@ export interface Piece {
   b: number;
 }
 
+/**
+ * 操作中のピース。a が軸、b は rot で位置が変わる（ぷよぷよと同じ4方向回転）
+ * rot 0: 右 / 1: 下 / 2: 左 / 3: 上
+ */
 export interface Active extends Piece {
   r: number;
   c: number;
+  rot: number;
 }
 
 export interface Order {
@@ -36,21 +42,30 @@ export interface Order {
 
 export type GameEvent =
   | { type: 'move' }
-  | { type: 'swap' }
+  | { type: 'rotate' }
   | { type: 'lock'; hard: boolean; dist: number }
   | { type: 'clear'; res: ClearResult; chain: number; score: number; attack: number }
   | { type: 'chainEnd'; chain: number }
   | { type: 'order'; order: Order }
   | { type: 'garbageDrop'; n: number }
+  | { type: 'gaugeFull' }
+  | { type: 'special' }
   | { type: 'gameover' };
 
 type Phase = 'fall' | 'gravity' | 'clearing' | 'dead' | 'idle';
 
 export const CLEAR_TIME = 0.42;
+export const SPAWN_C = 4;
+export const GAUGE_MAX = 50;
 const LOCK_DELAY = 0.45;
 const MAX_LOCK_RESETS = 14;
-const SPAWN_C = 5;
-const MAX_GARBAGE_DROP = 16;
+const MAX_GARBAGE_DROP = 14;
+export const ROT_OFFS: [number, number][] = [
+  [0, 1],
+  [1, 0],
+  [0, -1],
+  [-1, 0],
+];
 
 export interface CellAnim {
   c: number;
@@ -65,6 +80,8 @@ export class Board {
   grid: Grid = newGrid();
   phase: Phase = 'idle';
   active: Active | null = null;
+  /** ピースが出るたびに増える番号（描画側で新ピースを検知する用） */
+  pieceId = 0;
   queue: Piece[] = [];
   /** 描画用: 落下中のセル（grid には到着後の位置で入っている） */
   anims: CellAnim[] = [];
@@ -72,25 +89,29 @@ export class Board {
   bounce = new Map<number, number>();
   clearing: ClearResult | null = null;
   clearT = 0;
-  /** アクティブピースの向きが変わった時のくるっとアニメ */
-  flipT = 1;
 
   fallInterval = 0.75;
   softDrop = false;
+  /** 出てくる具の種類数（3〜5）。レベルで増える */
+  flavorCount = 3;
   private fallTimer = 0;
   private lockTimer = 0;
   private lockResets = 0;
-  private grounded = false;
+  grounded = false;
   chain = 0;
   pending = 0; // 受け取る予定のおじゃま
   private garbageDroppedThisTurn = false;
   private noriQueued = false;
+  /** 必殺技の間、操作中ピースを預かる */
+  private held: Active | null = null;
 
+  gauge = 0;
   score = 0;
   totalCleared = 0;
   maxChain = 0;
   nigiriCount = 0;
   ordersDone = 0;
+  specialsUsed = 0;
   order: Order;
 
   onEvent: (e: GameEvent) => void = () => {};
@@ -101,6 +122,7 @@ export class Board {
 
   start() {
     this.grid = newGrid();
+    this.order = this.makeOrder();
     this.queue = [this.randomPiece(), this.randomPiece()];
     this.spawn();
   }
@@ -109,25 +131,30 @@ export class Board {
     return this.phase === 'dead';
   }
 
+  get gaugeFull() {
+    return this.gauge >= GAUGE_MAX;
+  }
+
   private randomPiece(): Piece {
-    return {
-      kind: 'pair',
-      a: Math.floor(this.rng() * FLAVOR_COUNT),
-      b: Math.floor(this.rng() * FLAVOR_COUNT),
-    };
+    const n = Math.min(FLAVOR_COUNT, Math.max(1, this.flavorCount));
+    // 乱数は常に2回引く（種類数が違っても両者の並びがずれないように）
+    const x = this.rng();
+    const y = this.rng();
+    return { kind: 'pair', a: Math.floor(x * n), b: Math.floor(y * n) };
   }
 
   private makeOrder(): Order {
-    const need = Math.min(18, 9 + this.ordersDone * 2);
-    return { flavor: Math.floor(this.orderRng() * FLAVOR_COUNT), need, have: 0 };
+    const need = Math.min(18, 8 + this.ordersDone * 2);
+    return { flavor: Math.floor(this.orderRng() * this.flavorCount), need, have: 0 };
   }
 
-  activeCells(p: Active | null = this.active): { r: number; c: number; v: number }[] {
+  activeCells(p: Active | null = this.active): { r: number; c: number; v: number; dr: number; dc: number }[] {
     if (!p) return [];
-    if (p.kind === 'nori') return [{ r: p.r, c: p.c, v: NORI }];
+    if (p.kind === 'nori') return [{ r: p.r, c: p.c, v: NORI, dr: 0, dc: 0 }];
+    const [dr, dc] = ROT_OFFS[p.rot & 3];
     return [
-      { r: p.r, c: p.c, v: p.a },
-      { r: p.r, c: p.c + 1, v: p.b },
+      { r: p.r, c: p.c, v: p.a, dr: 0, dc: 0 },
+      { r: p.r + dr, c: p.c + dc, v: p.b, dr, dc },
     ];
   }
 
@@ -146,14 +173,11 @@ export class Board {
     }
     const next = this.queue.shift()!;
     while (this.queue.length < 2) this.queue.push(this.randomPiece());
-    const p: Active = { ...next, r: 0, c: SPAWN_C };
+    const p: Active = { ...next, r: 0, c: SPAWN_C, rot: 0 };
     this.active = p;
-    this.fallTimer = 0;
-    this.lockTimer = 0;
-    this.lockResets = 0;
-    this.grounded = false;
+    this.pieceId++;
+    this.resetFallState();
     this.garbageDroppedThisTurn = false;
-    this.flipT = 1;
     if (!this.fits(p)) {
       this.active = null;
       this.phase = 'dead';
@@ -163,13 +187,26 @@ export class Board {
     this.phase = 'fall';
   }
 
+  private resetFallState() {
+    this.fallTimer = 0;
+    this.lockTimer = 0;
+    this.lockResets = 0;
+    this.grounded = false;
+  }
+
+  /** 落下の途中（0〜1）。なめらかに描くために使う */
+  fallFrac(): number {
+    if (this.phase !== 'fall' || !this.active || this.grounded) return 0;
+    const interval = this.softDrop ? Math.min(this.fallInterval, 0.035) : this.fallInterval;
+    return Math.min(0.999, this.fallTimer / interval);
+  }
+
   // ---------- 入力 ----------
   move(dc: number): boolean {
     if (this.phase !== 'fall' || !this.active) return false;
     const p = { ...this.active, c: this.active.c + dc };
     if (!this.fits(p)) return false;
     this.active = p;
-    this.flipT = 0;
     this.afterManipulate();
     this.onEvent({ type: 'move' });
     return true;
@@ -184,15 +221,32 @@ export class Board {
     }
   }
 
-  swap() {
+  /** 回転（dir: 1 = 時計回り, -1 = 反時計回り）。壁や床に当たったら軸をずらす */
+  rotate(dir = 1) {
     if (this.phase !== 'fall' || !this.active || this.active.kind !== 'pair') return;
-    if (this.active.a === this.active.b) {
-      this.onEvent({ type: 'swap' });
-      return;
+    const cur = this.active;
+    const rot = (cur.rot + dir + 4) & 3;
+    const [dr, dc] = ROT_OFFS[rot];
+    const kicks: [number, number][] = [
+      [0, 0],
+      [-dr, -dc],
+      [-1, 0],
+    ];
+    for (const [kr, kc] of kicks) {
+      const p: Active = { ...cur, rot, r: cur.r + kr, c: cur.c + kc };
+      if (this.fits(p)) {
+        this.active = p;
+        this.afterManipulate();
+        this.onEvent({ type: 'rotate' });
+        return;
+      }
     }
-    this.active = { ...this.active, a: this.active.b, b: this.active.a };
-    this.afterManipulate();
-    this.onEvent({ type: 'swap' });
+    // 縦向きで左右がふさがっている時は上下入れかえ（クイックターン）
+    if (cur.rot === 1 || cur.rot === 3) {
+      this.active = { ...cur, a: cur.b, b: cur.a };
+      this.afterManipulate();
+      this.onEvent({ type: 'rotate' });
+    }
   }
 
   hardDrop() {
@@ -209,6 +263,40 @@ export class Board {
     this.lock(true, dist);
   }
 
+  /** 必殺技「ぜんぶにぎり」 */
+  special(): boolean {
+    if (!this.gaugeFull || this.phase !== 'fall' || !this.active) return false;
+    const res = findSpecialClear(this.grid);
+    this.gauge = 0;
+    this.specialsUsed++;
+    this.held = this.active;
+    this.active = null;
+    this.chain = 0;
+    this.onEvent({ type: 'special' });
+    if (!res.cells.length && !res.garbage.length) {
+      this.restoreHeld();
+      return true;
+    }
+    this.startClear(res);
+    return true;
+  }
+
+  private restoreHeld() {
+    const h = this.held!;
+    this.held = null;
+    let p = { ...h };
+    // 下に何かが落ちてきて重なったら上へ逃がす
+    while (!this.fits(p) && p.r > 0) p = { ...p, r: p.r - 1 };
+    if (!this.fits(p)) {
+      this.phase = 'dead';
+      this.onEvent({ type: 'gameover' });
+      return;
+    }
+    this.active = p;
+    this.resetFallState();
+    this.phase = 'fall';
+  }
+
   private afterManipulate() {
     if (this.grounded && this.lockResets < MAX_LOCK_RESETS) {
       this.lockTimer = 0;
@@ -219,22 +307,26 @@ export class Board {
   /** 着地予想（ちぎり後の各セル位置） */
   ghost(): { r: number; c: number; v: number }[] {
     if (!this.active) return [];
+    // 下にあるセルから順に置いていく（結果は activeCells と同じ並び）
     const cells = this.activeCells();
-    const out: { r: number; c: number; v: number }[] = [];
-    for (const cell of cells) {
+    const order = cells.map((_, i) => i).sort((x, y) => cells[y].r - cells[x].r);
+    const used = new Set<number>();
+    const out: { r: number; c: number; v: number }[] = new Array(cells.length);
+    for (const i of order) {
+      const cell = cells[i];
       let r = cell.r;
-      while (r + 1 < ROWS && this.grid[idx(r + 1, cell.c)] === EMPTY) r++;
-      out.push({ r, c: cell.c, v: cell.v });
+      while (r + 1 < ROWS && this.grid[idx(r + 1, cell.c)] === EMPTY && !used.has(idx(r + 1, cell.c))) r++;
+      used.add(idx(r, cell.c));
+      out[i] = { r, c: cell.c, v: cell.v };
     }
     return out;
   }
 
   // ---------- 進行 ----------
   update(dt: number) {
-    this.flipT = Math.min(1, this.flipT + dt / 0.09);
     for (const [k, t] of this.bounce) {
       const nt = t + dt;
-      if (nt > 0.18) this.bounce.delete(k);
+      if (nt > 0.2) this.bounce.delete(k);
       else this.bounce.set(k, nt);
     }
     switch (this.phase) {
@@ -257,7 +349,7 @@ export class Board {
       }
       case 'clearing':
         this.clearT += dt;
-        if (this.clearT >= CLEAR_TIME) {
+        if (this.clearT >= CLEAR_TIME * (this.clearing?.special ? 1.6 : 1)) {
           const res = this.clearing!;
           for (const i of res.cells) this.grid[i] = EMPTY;
           for (const i of res.garbage) this.grid[i] = EMPTY;
@@ -275,10 +367,15 @@ export class Board {
     if (this.fits(below)) {
       this.grounded = false;
       this.fallTimer += dt;
-      if (this.fallTimer >= interval) {
+      while (this.fallTimer >= interval) {
         this.fallTimer -= interval;
-        this.active = below;
-        this.flipT = 0;
+        const cur = this.active!;
+        const nb = { ...cur, r: cur.r + 1 };
+        if (!this.fits(nb)) {
+          this.fallTimer = 0;
+          break;
+        }
+        this.active = nb;
         if (this.softDrop) this.score += 1;
       }
     } else {
@@ -311,41 +408,55 @@ export class Board {
       to: m.to,
       v: m.v,
       t: 0,
-      dur: 0.05 + 0.032 * (m.to - m.from),
+      dur: 0.06 + 0.045 * Math.sqrt(m.to - m.from) * 1.6,
     }));
     this.phase = 'gravity';
+  }
+
+  private startClear(res: ClearResult) {
+    this.chain++;
+    this.maxChain = Math.max(this.maxChain, this.chain);
+    const { score, attack } = scoreClear(res, this.chain);
+    this.score += score;
+    this.totalCleared += res.cells.length;
+    this.nigiriCount += res.nigiri;
+    // 必殺ゲージ
+    if (!res.special) {
+      const before = this.gaugeFull;
+      this.gauge = Math.min(GAUGE_MAX, this.gauge + res.cells.length + (this.chain - 1) * 4 + res.nigiri * 12 + res.garbage.length * 0.5);
+      if (!before && this.gaugeFull) this.onEvent({ type: 'gaugeFull' });
+    }
+    // 注文
+    const got = res.byFlavor[this.order.flavor] ?? 0;
+    if (got > 0 && !res.nori) {
+      this.order.have = Math.min(this.order.need, this.order.have + got);
+      if (this.order.have >= this.order.need) {
+        this.ordersDone++;
+        this.noriQueued = true;
+        this.score += 300 * this.ordersDone;
+        this.onEvent({ type: 'order', order: { ...this.order } });
+        this.order = this.makeOrder();
+      }
+    }
+    this.clearing = res;
+    this.clearT = 0;
+    this.phase = 'clearing';
+    this.onEvent({ type: 'clear', res, chain: this.chain, score, attack });
   }
 
   private afterGravity() {
     const res = findClear(this.grid);
     if (res) {
-      this.chain++;
-      this.maxChain = Math.max(this.maxChain, this.chain);
-      const { score, attack } = scoreClear(res, this.chain);
-      this.score += score;
-      this.totalCleared += res.cells.length;
-      this.nigiriCount += res.nigiri;
-      // 注文
-      const got = res.byFlavor[this.order.flavor] ?? 0;
-      if (got > 0 && !res.nori) {
-        this.order.have = Math.min(this.order.need, this.order.have + got);
-        if (this.order.have >= this.order.need) {
-          this.ordersDone++;
-          this.noriQueued = true;
-          this.score += 300 * this.ordersDone;
-          this.onEvent({ type: 'order', order: { ...this.order } });
-          this.order = this.makeOrder();
-        }
-      }
-      this.clearing = res;
-      this.clearT = 0;
-      this.phase = 'clearing';
-      this.onEvent({ type: 'clear', res, chain: this.chain, score, attack });
+      this.startClear(res);
       return;
     }
     if (this.chain > 0) {
       this.onEvent({ type: 'chainEnd', chain: this.chain });
       this.chain = 0;
+    }
+    if (this.held) {
+      this.restoreHeld();
+      return;
     }
     if (this.pending > 0 && !this.garbageDroppedThisTurn) {
       this.garbageDroppedThisTurn = true;
