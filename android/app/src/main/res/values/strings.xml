@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">おにぎりバトル！</string>
+    <string name="title_activity_main">おにぎりバトル！</string>
+    <string name="package_name">com.onigiribattle.app</string>
+    <string name="custom_url_scheme">com.onigiribattle.app</string>
+</resources>
