@@ -21,11 +21,18 @@
           <canvas id="logo-art" width="320" height="140"></canvas>
           <h1><span>おにぎり</span><span class="b">バトル！</span></h1>
           <p class="tag">三角をつなげて、にぎって、ぶつけろ！</p>
+          <p class="my-title" id="my-title" hidden></p>
         </div>
         <div class="menu">
-          <button class="btn primary" data-act="cpu">CPUとたいせん</button>
+          <button class="btn primary" data-act="adventure">ぼうけんモード<small>5つのエリアを攻略しよう</small></button>
+          <button class="btn" data-act="cpu">CPUとたいせん</button>
           <button class="btn" data-act="solo">ひとりでエンドレス</button>
-          <button class="btn sub" data-act="howto">あそびかた</button>
+          <button class="btn special" data-act="specials">とくべつルール<small>タイムアタック・おじゃま地獄・色しばり</small></button>
+          <div class="btn-row">
+            <button class="btn small" data-act="records">実績・称号</button>
+            <button class="btn small" data-act="collection">コレクション<i class="dot" id="col-dot" hidden></i></button>
+            <button class="btn small" data-act="howto">あそびかた</button>
+          </div>
         </div>
         <p class="best" id="best"></p>
         <div class="toggles">
@@ -57,8 +64,69 @@
         <button class="btn sub" data-act="back">タイトルへ</button>
       </section>
 
+      <!-- 冒険モード（地図） -->
+      <section id="stages" class="screen map-screen">
+        <div class="map-top">
+          <button class="chip" data-act="back">← タイトル</button>
+          <b>ぼうけんの地図</b>
+          <span id="stages-head"></span>
+        </div>
+        <div class="map-scroll"><div id="world-map"></div></div>
+      </section>
+
+      <!-- とくべつルール -->
+      <section id="specials" class="screen">
+        <button class="chip back-top" data-act="back">← タイトルへ</button>
+        <h2>とくべつルール</h2>
+        <p class="sp-lead">いつもと違うルールで遊べます。★を集めるとお米がもらえます</p>
+        <div class="sp-list" id="sp-list"></div>
+      </section>
+
+      <!-- コレクション -->
+      <section id="collection" class="screen">
+        <button class="chip back-top" data-act="back">← タイトルへ</button>
+        <h2>コレクション</h2>
+        <p class="col-head" id="col-head"></p>
+        <div class="col-tabs" role="tablist">
+          <button data-coltab="chara" class="on">職人</button>
+          <button data-coltab="bg">背景</button>
+          <button data-coltab="title">称号</button>
+        </div>
+        <div class="col-list" id="col-list"></div>
+        <p class="col-note">お米は遊ぶともらえるゲームの中だけのポイントです。お金はかかりません。</p>
+      </section>
+
+      <!-- 実績・称号 -->
+      <section id="records" class="screen">
+        <button class="chip back-top" data-act="back">← タイトルへ</button>
+        <h2>実績・称号</h2>
+        <div class="records-head" id="records-head"></div>
+        <div class="title-picker" id="title-picker"></div>
+        <ul class="ach-list" id="ach-list"></ul>
+        <div class="data-box">
+          <h3 class="sec">データの引き継ぎ</h3>
+          <p class="data-note">データはこの端末のブラウザ（またはアプリ）の中に保存されます。別の端末やアプリ版に移すときは、引き継ぎコードを使ってください。</p>
+          <div class="btn-row">
+            <button class="btn small" id="data-export">コードを作る</button>
+            <button class="btn small" id="data-import">コードを入れる</button>
+          </div>
+          <textarea id="data-code" rows="4" hidden spellcheck="false"></textarea>
+          <div class="btn-row">
+            <button class="btn small" id="data-copy" hidden>コピー</button>
+            <button class="btn small" id="data-import-do" hidden>読み込む</button>
+          </div>
+          <p class="data-msg" id="data-msg"></p>
+          <div class="btn-row" id="data-confirm" hidden>
+            <button class="btn small primary" id="data-yes">置きかえる</button>
+            <button class="btn small" id="data-no">やめる</button>
+          </div>
+        </div>
+        <button class="btn sub" data-act="back">タイトルへ</button>
+      </section>
+
       <!-- ゲーム -->
       <section id="game" class="screen">
+        <div class="rotate-hint" aria-hidden="true"><b>📱↻</b>スマホを縦向きにすると、盤面が大きくなって遊びやすくなります</div>
         <canvas id="game-canvas"></canvas>
         <div class="topbar">
           <button class="icon-btn" id="pause-btn" aria-label="ポーズ">Ⅱ</button>
@@ -66,10 +134,22 @@
         </div>
       </section>
 
+      <!-- ミッション（ゲーム開始前） -->
+      <div id="mission" class="overlay">
+        <div class="panel">
+          <h2 id="mission-head">今回のミッション</h2>
+          <ul class="missions" id="mission-list"></ul>
+          <p class="mission-note" id="mission-note">プレイ中は、スコアの横の丸で進み具合が見られます</p>
+          <button class="btn primary" data-act="begin">スタート！</button>
+          <button class="btn sub" data-act="quit">タイトルへ</button>
+        </div>
+      </div>
+
       <!-- ポーズ -->
       <div id="pause" class="overlay">
         <div class="panel">
           <h2>ひとやすみ</h2>
+          <ul class="missions" id="pause-missions"></ul>
           <button class="btn primary" data-act="resume">つづける</button>
           <button class="btn" data-act="retry">さいしょから</button>
           <button class="btn sub" data-act="quit">タイトルへ</button>
@@ -78,14 +158,42 @@
 
       <!-- リザルト -->
       <div id="result" class="overlay">
-        <div class="panel">
+        <div class="panel result-panel">
+          <canvas id="result-art" width="180" height="120"></canvas>
           <h2 id="result-title">かち！</h2>
-          <canvas id="result-art" width="240" height="90"></canvas>
-          <dl class="stats" id="result-stats"></dl>
-          <p class="newbest" id="result-best"></p>
-          <button class="btn primary" data-act="retry">もういちど</button>
-          <button class="btn sub" data-act="quit">タイトルへ</button>
+          <div class="score-block">
+            <div class="score-label" id="result-mode">スコア</div>
+            <div class="score-num" id="result-score">0</div>
+            <div class="best-line" id="result-best"></div>
+          </div>
+          <div class="tiles" id="result-tiles"></div>
+          <div id="result-mission-sec" class="sec-wrap">
+            <h3 class="sec" id="result-mission-title">ミッション</h3>
+            <ul class="missions" id="result-missions"></ul>
+          </div>
+          <p class="coins" id="result-coins"></p>
+          <div id="result-ach" hidden>
+            <h3 class="sec">新しく手に入れたもの</h3>
+            <ul class="ach-new" id="result-ach-list"></ul>
+          </div>
+          <div id="result-goal">
+            <h3 class="sec">次の実績まで</h3>
+            <ul class="ach-next" id="result-goal-list"></ul>
+          </div>
+          <div id="result-next" hidden>
+            <h3 class="sec">次のミッション</h3>
+            <ul class="missions" id="next-missions"></ul>
+          </div>
+          <div class="result-actions">
+            <button class="btn primary" data-act="retry">もう一度挑戦する</button>
+            <div class="btn-row">
+              <button class="btn small" data-act="peek-next">次のミッション</button>
+              <button class="btn small" data-act="other-mode">別のモードへ</button>
+            </div>
+            <button class="btn sub" data-act="quit">タイトルへ</button>
+          </div>
         </div>
+        <div class="confetti" id="confetti"></div>
       </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
