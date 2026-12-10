@@ -1,14 +1,24 @@
 import { Board, GameEvent, Piece, GAUGE_MAX } from './game/board';
-import { AiDriver, Difficulty } from './game/ai';
-import { makeRng, rowOf, colOf, NORI, GARBAGE, ROWS, COLS } from './game/core';
+import type { Difficulty } from './game/ai';
+import { rowOf, colOf, NORI, GARBAGE, ROWS, COLS } from './game/core';
+import { Match, MatchEnd } from './game/match';
+import { ModeConfig, DIFF_NAME } from './game/modes';
+import { goalHud } from './meta/stages';
 import { BoardView } from './render/boardView';
 import { Raccoon } from './render/raccoon';
+import type { RunStats } from './meta/runStats';
+import { Mission, MissionRun, TIER_COLOR } from './meta/missions';
 import { FLAVORS, SQ3, getSprite } from './render/sprites';
 import { sound, vibrate } from './audio';
+
+/** マウスとキーボードの PC か（タッチの端末ならタッチ操作の説明を出す） */
+const KEYBOARD_FIRST = typeof matchMedia === 'function' && matchMedia('(hover: hover) and (pointer: fine)').matches;
 
 export type Mode = 'solo' | 'cpu';
 
 export interface MatchResult {
+  cfg: ModeConfig;
+  end: MatchEnd;
   mode: Mode;
   win: boolean;
   score: number;
@@ -17,6 +27,8 @@ export interface MatchResult {
   orders: number;
   time: number;
   difficulty?: Difficulty;
+  stats: RunStats;
+  missions: MissionRun[];
 }
 
 const FONT = '"M PLUS Rounded 1c", "Hiragino Maru Gothic ProN", "Arial Rounded MT Bold", sans-serif';
@@ -38,20 +50,14 @@ export class GameScreen {
   private dpr = 1;
   private cw = 0;
   private ch = 0;
-  player: Board;
-  cpu: Board | null = null;
+  readonly match: Match;
   private pv: BoardView;
   private cv: BoardView | null = null;
-  private ai: AiDriver | null = null;
-  private time = 0;
-  private level = 1;
   private paused = false;
-  private ended = false;
   private endTimer = -1;
   private raf = 0;
   private last = 0;
   private shots: Shot[] = [];
-  private soloRainTimer = 0;
   private hdr = { y: 0, h: 0, x: 0, w: 0 };
   private dangerBeep = 0;
   private banner: { text: string; t: number; color: string } | null = null;
@@ -61,35 +67,95 @@ export class GameScreen {
   private lastPieceId = -1;
   private flightFrom = { x: 0, y: 0 };
   private raccoonPos = { x: 0, y: 0, s: 0 };
-  flavorCount = 3;
   onFlavors: (n: number) => void = () => {};
+  onMissionDone: (m: MissionRun) => void = () => {};
   onEnd: (r: MatchResult) => void = () => {};
   onPauseRequest: () => void = () => {};
 
   constructor(
     private canvas: HTMLCanvasElement,
-    public mode: Mode,
-    public difficulty: Difficulty = 'normal',
+    readonly cfg: ModeConfig,
+    missions: Mission[] = [],
   ) {
     this.ctx = canvas.getContext('2d')!;
-    const seed = (Math.random() * 1e9) | 0;
-    this.player = new Board(makeRng(seed), makeRng(seed ^ 0x5bd1e995));
-    this.pv = new BoardView(this.player);
-    this.player.onEvent = (e) => this.handle(e, this.player, this.pv, true);
-    if (mode === 'cpu') {
-      this.cpu = new Board(makeRng(seed), makeRng(seed ^ 0x1234567));
-      this.cv = new BoardView(this.cpu);
+    const m = new Match(cfg, missions);
+    this.match = m;
+    this.pv = new BoardView(m.player);
+    if (m.cpu) {
+      this.cv = new BoardView(m.cpu);
       this.cv.showGhost = false;
-      this.cpu.onEvent = (e) => this.handle(e, this.cpu!, this.cv!, false);
-      this.ai = new AiDriver(this.cpu, difficulty, makeRng(seed ^ 0xabcdef));
     }
-    this.applyFlavorCount(true);
+    m.onBoardEvent = (e, b, isPlayer) => this.handle(e, b, isPlayer ? this.pv : this.cv!, isPlayer);
+    m.deliverAttack = (to, amount, from) => {
+      // たまが相手に届いてから、おじゃまが加わる
+      const v = from.board === m.player ? this.pv : this.cv!;
+      const tv = to === m.player ? this.pv : this.cv!;
+      const p0 = v.centroid(from.r, from.c);
+      this.shots.push({ x0: v.x + p0.x, y0: v.y + p0.y, x1: tv.x + tv.width / 2, y1: tv.y + tv.cellH, t: 0, dur: 0.5, amount, to });
+    };
+    m.onFlavors = (n, added) => {
+      this.onFlavors(n);
+      if (added) this.banner = { text: `新しい具「${FLAVORS[n - 1].name}」登場！`, t: 0, color: FLAVORS[n - 1].dark };
+    };
+    m.onLevel = (lv) => {
+      sound.setTempo(128 + lv * 3);
+      if (cfg.level === 'cleared') this.banner = { text: `レベル ${lv}`, t: 0, color: '#2e8bf0' };
+    };
+    m.onMissionDone = (run) => {
+      this.onMissionDone(run);
+      if (!m.ended) {
+        this.missionToast = { text: 'ミッション達成！', reward: run.m.reward, color: TIER_COLOR[run.m.tier], t: 0 };
+        sound.se('order');
+        vibrate([20, 30, 20]);
+        this.raccoon.cheer();
+      }
+    };
+    m.onGoalDone = () => {
+      if (!this.goalCheered) {
+        this.goalCheered = true;
+        this.raccoon.cheer();
+      }
+    };
+    m.onEnd = (end) => this.finish(end);
     this.resize();
   }
 
+  private goalCheered = false;
+
+  // ゲームの状態は Match が持つ（画面からは読むだけ）
+  get player() {
+    return this.match.player;
+  }
+  get cpu() {
+    return this.match.cpu;
+  }
+  get time() {
+    return this.match.time;
+  }
+  get level() {
+    return this.match.level;
+  }
+  get stats(): RunStats {
+    return this.match.stats;
+  }
+  get missions(): MissionRun[] {
+    return this.match.missions;
+  }
+  get flavorCount() {
+    return this.match.flavorCount;
+  }
+  get ended() {
+    return this.match.ended;
+  }
+  get mode(): Mode {
+    return this.cfg.cpu ? 'cpu' : 'solo';
+  }
+  get difficulty(): Difficulty {
+    return this.cfg.cpu ?? 'normal';
+  }
+
   start() {
-    this.player.start();
-    this.cpu?.start();
+    this.match.start();
     this.banner = { text: 'スタート！', t: 0, color: '#ef3b55' };
     sound.startBgm(128);
     this.last = performance.now();
@@ -122,27 +188,10 @@ export class GameScreen {
     return this.paused;
   }
 
-  /** レベルに応じた具の種類数 */
-  private targetFlavors(): number {
-    if (this.mode === 'solo') return this.level <= 5 ? 3 : this.level <= 10 ? 4 : 5;
-    const base = { easy: 3, normal: 4, hard: 5 }[this.difficulty];
-    return Math.min(5, base + (this.level >= 5 ? 1 : 0) + (this.level >= 9 ? 1 : 0));
-  }
-
-  private applyFlavorCount(initial = false) {
-    const n = this.targetFlavors();
-    if (n === this.flavorCount && !initial) return;
-    const added = n > this.flavorCount && !initial;
-    this.flavorCount = n;
-    this.player.flavorCount = n;
-    if (this.cpu) this.cpu.flavorCount = n;
-    this.onFlavors(n);
-    if (added) this.banner = { text: `新しい具「${FLAVORS[n - 1].name}」登場！`, t: 0, color: FLAVORS[n - 1].dark };
-  }
-
   // ---------- レイアウト ----------
   resize() {
-    const dpr = Math.min(3, window.devicePixelRatio || 1);
+    // 3倍の画面でも2倍で描く（見た目はほぼ同じで、描く量が半分以下になり軽い）
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
     this.dpr = dpr;
     const rect = this.canvas.getBoundingClientRect();
     this.cw = rect.width;
@@ -225,8 +274,6 @@ export class GameScreen {
 
   // ---------- イベント ----------
   private handle(e: GameEvent, b: Board, v: BoardView, isPlayer: boolean) {
-    const opp = b === this.player ? this.cpu : this.player;
-    const oppView = b === this.player ? this.cv : this.pv;
     switch (e.type) {
       case 'move':
         if (isPlayer) sound.se('move');
@@ -294,27 +341,6 @@ export class GameScreen {
         } else {
           sound.clear(Math.max(1, e.chain - 2), false);
         }
-        // 攻撃
-        let atk = e.attack;
-        if (this.mode === 'solo') atk = 0;
-        if (atk > 0) {
-          const off = Math.min(b.pending, atk);
-          b.pending -= off;
-          atk -= off;
-        }
-        if (atk > 0 && opp && oppView) {
-          const from = v.centroid(rr, cc);
-          this.shots.push({
-            x0: v.x + from.x,
-            y0: v.y + from.y,
-            x1: oppView.x + oppView.width / 2,
-            y1: oppView.y + oppView.cellH,
-            t: 0,
-            dur: 0.5,
-            amount: atk,
-            to: opp,
-          });
-        }
         break;
       }
       case 'chainEnd':
@@ -335,66 +361,62 @@ export class GameScreen {
         }
         break;
       case 'gameover':
-        this.finish(!isPlayer);
         break;
     }
   }
 
-  private finish(win: boolean) {
-    if (this.ended) return;
-    this.ended = true;
+  private missionToast: { text: string; reward: number; color: string; t: number } | null = null;
+
+  private finish(end: MatchEnd) {
     this.endTimer = 0;
-    this.player.softDrop = false;
     sound.stopBgm();
-    sound.se(this.mode === 'solo' ? 'lose' : win ? 'win' : 'lose');
-    this.banner = { text: this.mode === 'solo' ? 'おしまい！' : win ? 'かち！' : 'まけ…', t: 0, color: win ? '#ef3b55' : '#5a6b8a' };
+    const kind = this.cfg.kind;
+    let text: string;
+    let good = end.success;
+    if (kind === 'stage') text = end.success ? 'クリア！' : end.reason === 'timeUp' ? 'タイムアップ…' : 'しっぱい…';
+    else if (this.cfg.cpu) text = end.reason === 'cpuDead' ? 'かち！' : 'まけ…';
+    else if (kind === 'special') {
+      // とくべつルール：時間いっぱい遊べた・こげを全部消せたら成功
+      text = end.reason === 'goal' ? 'クリア！' : end.reason === 'timeUp' ? 'タイムアップ！' : 'おしまい！';
+      good = end.reason !== 'dead';
+    }
+    else {
+      text = end.reason === 'timeUp' ? 'タイムアップ！' : 'おしまい！';
+      good = false;
+    }
+    sound.se(good ? 'win' : 'lose');
+    this.banner = { text, t: 0, color: good ? '#ef3b55' : '#5a6b8a' };
   }
 
   // ---------- 更新 ----------
   private update(dt: number) {
     if (this.paused) return;
-    if (!this.ended) this.time += dt;
     const p = this.player;
-    const prevLevel = this.level;
-    if (this.mode === 'solo') {
-      this.level = 1 + Math.floor(p.totalCleared / 30);
-      this.soloRainTimer += dt;
-      if (this.level >= 3 && this.soloRainTimer > 24) {
-        this.soloRainTimer = 0;
-        p.pending += Math.min(8, this.level - 1);
-      }
-    } else {
-      this.level = 1 + Math.floor(this.time / 35);
-    }
-    if (this.level !== prevLevel) {
-      sound.setTempo(128 + this.level * 3);
-      if (this.mode === 'solo') this.banner = { text: `レベル ${this.level}`, t: 0, color: '#2e8bf0' };
-      this.applyFlavorCount();
-    }
-    const interval = Math.max(0.06, 0.72 * Math.pow(0.86, this.level - 1));
-    p.fallInterval = interval;
-    if (this.cpu) this.cpu.fallInterval = interval;
-
     if (!this.ended) {
-      p.update(dt);
-      if (this.cpu) {
-        this.ai!.update(dt);
-        this.cpu.update(dt);
-      }
+      this.match.update(dt);
     } else {
       this.endTimer += dt;
       if (this.endTimer > 1.6 && this.endTimer - dt <= 1.6) {
+        const end = this.match.end!;
         this.onEnd({
+          cfg: this.cfg,
+          end,
           mode: this.mode,
-          win: !p.dead,
+          win: end.reason === 'cpuDead',
           score: p.score,
           maxChain: p.maxChain,
           nigiri: p.nigiriCount,
           orders: p.ordersDone,
           time: this.time,
-          difficulty: this.difficulty,
+          difficulty: this.cfg.cpu,
+          stats: this.stats,
+          missions: this.missions,
         });
       }
+    }
+    if (this.missionToast) {
+      this.missionToast.t += dt;
+      if (this.missionToast.t > 2.2) this.missionToast = null;
     }
     // アライグマ
     if (p.pieceId !== this.lastPieceId) {
@@ -445,7 +467,7 @@ export class GameScreen {
     this.pv.draw(ctx, dpr, this.time);
     if (this.cv && this.cpu) {
       this.cv.draw(ctx, dpr, this.time);
-      const label = { easy: 'CPU やさしい', normal: 'CPU ふつう', hard: 'CPU むずかしい' }[this.difficulty];
+      const label = `CPU ${DIFF_NAME[this.difficulty]}`;
       ctx.font = `800 ${w * 0.24}px ${FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'alphabetic';
@@ -499,6 +521,7 @@ export class GameScreen {
       ctx.restore();
       if (this.ended) b.t = Math.min(b.t, 0.5);
     }
+    this.drawMissionToast(ctx);
   }
 
   private drawPiece(ctx: CanvasRenderingContext2D, piece: Piece, x: number, y: number, w: number) {
@@ -612,8 +635,30 @@ export class GameScreen {
     this.fitFont(ctx, rest, ow - 8, w * 0.22, 800);
     ctx.fillText(rest, ox + ow / 2, by + w * 0.52);
 
-    // 右側：ひとりモードはレベル
-    if (!this.cv) {
+    // 右側：目標のあるモードは目標、ひとりモードはレベル
+    const gs = this.match.goalState();
+    if (!this.cv && gs && this.cfg.goal) {
+      const rx = x + this.hdr.w - rightW;
+      const rw = rightW;
+      this.roundBox(ctx, rx, y, rw, nh, w * 0.22, gs.done ? '#fff4c4' : '#ffffff', gs.done ? '#ffb31a' : '#f0c9a8');
+      ctx.fillStyle = '#c0703f';
+      ctx.font = `800 ${w * 0.24}px ${FONT}`;
+      ctx.fillText('目標', rx + rw / 2, y + w * 0.32);
+      // 何を集めるか（短く）
+      ctx.fillStyle = '#5a3a2a';
+      const label = goalHud(this.cfg.goal);
+      this.fitFont(ctx, label, rw - 10, w * 0.24, 900);
+      ctx.fillText(label, rx + rw / 2, y + w * 0.95);
+      if (this.cfg.goal.type === 'survive') {
+        ctx.font = `800 ${w * 0.17}px ${FONT}`;
+        ctx.fillStyle = '#a07050';
+        ctx.fillText('秒', rx + rw / 2, y + w * 1.25);
+      }
+      ctx.fillStyle = gs.done ? '#e08a00' : '#2e8bf0';
+      ctx.font = `900 ${w * 0.34}px ${FONT}`;
+      this.fitFont(ctx, gs.done ? 'OK!' : `${gs.value}/${gs.target}`, rw - 8, w * 0.34, 900);
+      ctx.fillText(gs.done ? 'OK!' : `${gs.value.toLocaleString()}/${gs.target.toLocaleString()}`, rx + rw / 2, y + nh - w * 0.18);
+    } else if (!this.cv) {
       const rx = x + this.hdr.w - rightW;
       const rw = rightW;
       this.roundBox(ctx, rx, y, rw, nh, w * 0.22, '#ffffff', '#f0c9a8');
@@ -650,9 +695,17 @@ export class GameScreen {
     const ss = Math.floor(this.time % 60)
       .toString()
       .padStart(2, '0');
-    ctx.fillText(this.mode === 'cpu' ? `Lv${this.level}  ${mm}:${ss}` : `${mm}:${ss}`, this.cv ? ox + ow : x + this.hdr.w - w * 0.05, sy);
+    const left = this.match.timeLeft();
+    if (left !== null) {
+      const lm = Math.floor(Math.ceil(left) / 60);
+      const ls = (Math.ceil(left) % 60).toString().padStart(2, '0');
+      ctx.fillStyle = left <= 10 ? '#ef3b55' : '#c0703f';
+      if (left <= 10) ctx.font = `900 ${w * 0.3}px ${FONT}`;
+      ctx.fillText(`残り ${lm}:${ls}`, x + this.hdr.w - w * 0.05, sy);
+    } else ctx.fillText(this.mode === 'cpu' ? `Lv${this.level}  ${mm}:${ss}` : `${mm}:${ss}`, x + this.hdr.w - w * 0.05, sy);
 
     this.drawGauge(ctx);
+    this.drawMissionPips(ctx, sy);
 
     // 操作ヒント（はじめの数秒だけ、盤面のすぐ上にうっすら）
     if (this.time < 7 && !this.ended) {
@@ -661,7 +714,7 @@ export class GameScreen {
       ctx.globalAlpha = Math.max(0, a);
       ctx.textAlign = 'center';
       let fs = w * 0.2;
-      const text = 'ドラッグ＝移動　タップ＝回転　下にはらう＝落とす';
+      const text = KEYBOARD_FIRST ? '←→＝移動　↑＝回転　↓＝ゆっくり　スペース＝落とす' : 'ドラッグ＝移動　タップ＝回転　下にはらう＝落とす';
       ctx.font = `800 ${fs}px ${FONT}`;
       const tw = ctx.measureText(text).width;
       if (tw > this.pv.width - 8) fs *= (this.pv.width - 8) / tw;
@@ -670,6 +723,90 @@ export class GameScreen {
       ctx.fillText(text, this.pv.x + this.pv.width / 2, this.pv.y - w * 0.3);
       ctx.restore();
     }
+  }
+
+  /** スコア行の中央に、ミッションの進み具合を小さな丸で表示 */
+  private drawMissionPips(ctx: CanvasRenderingContext2D, baseline: number) {
+    if (!this.missions.length) return;
+    const w = this.pv.w;
+    const r = w * 0.15;
+    const gap = w * 0.08;
+    const n = this.missions.length;
+    const total = n * r * 2 + (n - 1) * gap;
+    // スコアと時間の間に置く
+    const cx0 = this.hdr.x + this.hdr.w * 0.56 - total / 2 + r;
+    const cy = baseline - w * 0.11;
+    ctx.save();
+    this.missions.forEach((m, i) => {
+      const x = cx0 + i * (r * 2 + gap);
+      const col = TIER_COLOR[m.m.tier];
+      ctx.beginPath();
+      ctx.arc(x, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = m.done ? col : '#ffffff';
+      ctx.globalAlpha = m.failed ? 0.45 : 1;
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.5, w * 0.035);
+      ctx.strokeStyle = '#f0dccb';
+      ctx.stroke();
+      if (!m.done && m.ratio > 0) {
+        ctx.beginPath();
+        ctx.arc(x, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * m.ratio);
+        ctx.strokeStyle = col;
+        ctx.stroke();
+      }
+      ctx.strokeStyle = m.done ? '#ffffff' : m.failed ? '#9a8a80' : col;
+      ctx.lineWidth = Math.max(1.5, w * 0.03);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      if (m.done) {
+        ctx.moveTo(x - r * 0.45, cy);
+        ctx.lineTo(x - r * 0.1, cy + r * 0.38);
+        ctx.lineTo(x + r * 0.5, cy - r * 0.35);
+      } else if (m.failed) {
+        ctx.moveTo(x - r * 0.35, cy - r * 0.35);
+        ctx.lineTo(x + r * 0.35, cy + r * 0.35);
+        ctx.moveTo(x + r * 0.35, cy - r * 0.35);
+        ctx.lineTo(x - r * 0.35, cy + r * 0.35);
+      } else {
+        ctx.arc(x, cy, r * 0.18, 0, Math.PI * 2);
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    });
+    ctx.restore();
+  }
+
+  private drawMissionToast(ctx: CanvasRenderingContext2D) {
+    const t = this.missionToast;
+    if (!t) return;
+    const w = this.pv.w;
+    const k = t.t / 2.2;
+    const slide = k < 0.1 ? 1 - k / 0.1 : k > 0.85 ? (k - 0.85) / 0.15 : 0;
+    const bw = this.pv.width * 0.86;
+    const bh = w * 1.15;
+    const x = this.pv.x + (this.pv.width - bw) / 2;
+    const y = this.pv.y + w * 0.4 - slide * w * 1.6;
+    ctx.save();
+    ctx.globalAlpha = 1 - Math.max(0, (k - 0.85) / 0.15);
+    ctx.beginPath();
+    ctx.roundRect(x, y, bw, bh, w * 0.3);
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = 'rgba(120,60,20,0.3)';
+    ctx.shadowBlur = 12;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = t.color;
+    ctx.stroke();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = t.color;
+    this.fitFont(ctx, '★ ' + t.text, bw - bh * 0.6, w * 0.34, 900);
+    ctx.fillText('★ ' + t.text, x + bw / 2, y + bh * 0.36);
+    ctx.fillStyle = '#a0741a';
+    ctx.font = `900 ${w * 0.26}px ${FONT}`;
+    ctx.fillText(`+${t.reward} お米`, x + bw / 2, y + bh * 0.72);
+    ctx.restore();
   }
 
   private fitFont(ctx: CanvasRenderingContext2D, text: string, maxW: number, size: number, weight: number) {

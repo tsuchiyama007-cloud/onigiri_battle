@@ -7,11 +7,33 @@
 
 export type RaccoonMood = 'knead' | 'toss' | 'tired' | 'cheer' | 'panic' | 'yawn';
 
-const FUR = '#a89f9b';
-const FUR_LIGHT = '#c9c1bd';
-const ARM = '#958b87'; // 腕は体より少し濃くして境目を見せる
-const LINE = '#7c716d';
-const MASK = '#4a3e3c';
+import type { CharaLook } from '../meta/collection';
+
+// 色は着がえ（コレクション）で変わる。描く直前に look から入れる
+let FUR = '#a89f9b';
+let FUR_LIGHT = '#c9c1bd';
+let ARM = '#958b87'; // 腕は体より少し濃くして境目を見せる
+let LINE = '#7c716d';
+let MASK = '#4a3e3c';
+let APRON = '#5b8fe0';
+let MARK = '米';
+let HAT: CharaLook['hat'] = 'hachimaki';
+
+let defaultLook: CharaLook | null = null;
+/** これから作るアライグマの見た目（null でいつもの） */
+export function setDefaultLook(look: CharaLook | null) {
+  defaultLook = look;
+}
+function applyLook(l: CharaLook | null) {
+  FUR = l?.fur ?? '#a89f9b';
+  FUR_LIGHT = l?.furLight ?? '#c9c1bd';
+  ARM = l?.arm ?? '#958b87';
+  LINE = l?.line ?? '#7c716d';
+  MASK = l?.mask ?? '#4a3e3c';
+  APRON = l?.apron ?? '#5b8fe0';
+  MARK = l?.mark ?? '米';
+  HAT = l?.hat ?? 'hachimaki';
+}
 const BELLY = '#f4eeea';
 const INK = '#2b2224';
 const PINK = '#ffb3c4';
@@ -42,6 +64,7 @@ export class Raccoon {
   private gyuT = 9;
   danger = 0;
   level = 1;
+  look: CharaLook | null = defaultLook;
 
   /** 手に何か持っているか（投げた直後は空） */
   get handsFull() {
@@ -61,6 +84,11 @@ export class Raccoon {
 
   toss() {
     this.set('toss', 0.5);
+  }
+
+  /** その気分のままにする（リザルト画面用） */
+  hold(m: RaccoonMood) {
+    this.set(m, 1e9);
   }
 
   cheer() {
@@ -195,6 +223,7 @@ export class Raccoon {
     const p = this.pose();
     const closed = this.blinkT < 0;
     const effort = (this.mood === 'knead' || this.mood === 'panic') && p.pr > 0.8 && p.arms === 'knead';
+    applyLook(this.look);
     ctx.save();
     ctx.translate(x + p.bx * u, y);
     ctx.lineCap = 'round';
@@ -259,13 +288,19 @@ export class Raccoon {
     ctx.lineTo(11 * u, -8 * u);
     ctx.quadraticCurveTo(0, -4 * u, -11 * u, -8 * u);
     ctx.closePath();
-    ctx.fillStyle = '#5b8fe0';
+    ctx.fillStyle = APRON;
     ctx.fill();
-    ctx.fillStyle = '#ffffff';
+    const lightApron = APRON === '#f2f2f2';
+    if (lightApron) {
+      ctx.lineWidth = 1 * u;
+      ctx.strokeStyle = '#c9c9c9';
+      ctx.stroke();
+    }
+    ctx.fillStyle = lightApron ? '#ef3b55' : '#ffffff';
     ctx.font = `900 ${8 * u}px "M PLUS Rounded 1c", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('米', 0, -16 * u);
+    ctx.fillText(MARK, 0, -16 * u);
 
     // 頭（大きめ・まんまる）
     const hy = -65 * u + p.pr * 1.5 * u;
@@ -300,28 +335,7 @@ export class Raccoon {
     ctx.beginPath();
     ctx.ellipse(0, -9 * u, 6 * u, 9 * u, 0, 0, Math.PI * 2);
     ctx.fill();
-    // はちまき
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.ellipse(0, -15 * u, 28 * u, 5 * u, 0, Math.PI, 0);
-    ctx.lineTo(28 * u, -12 * u);
-    ctx.ellipse(0, -12 * u, 28 * u, 4 * u, 0, 0, Math.PI, true);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = '#ef5a6f';
-    ctx.lineWidth = 1.5 * u;
-    ctx.beginPath();
-    ctx.ellipse(0, -13.5 * u, 28 * u, 4.5 * u, 0, Math.PI * 1.05, Math.PI * 1.95);
-    ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    const flap = Math.sin(this.t * 6) * 2 * u;
-    ctx.beginPath();
-    ctx.ellipse(28 * u, -15 * u, 4 * u, 3 * u, 0, 0, Math.PI * 2);
-    ctx.moveTo(30 * u, -15 * u);
-    ctx.lineTo(39 * u, -21 * u + flap);
-    ctx.lineTo(37 * u, -12 * u + flap);
-    ctx.closePath();
-    ctx.fill();
+    if (HAT === 'hachimaki') this.hachimaki(ctx, u);
     // 目のまわりのマスク（丸くやわらかく）
     ctx.fillStyle = MASK;
     for (const sx of [-1, 1]) {
@@ -351,6 +365,7 @@ export class Raccoon {
     ctx.fill();
     // 口
     this.mouth(ctx, u, effort);
+    if (HAT !== 'hachimaki') this.hat(ctx, u);
     // ほっぺ（大きめピンク）
     ctx.fillStyle = 'rgba(255,130,160,0.5)';
     for (const sx of [-1, 1]) {
@@ -487,6 +502,150 @@ export class Raccoon {
       ctx.fillText(bubble, bx, by);
       ctx.restore();
     }
+  }
+
+  /** はちまき（いつもの） */
+  private hachimaki(ctx: CanvasRenderingContext2D, u: number) {
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(0, -15 * u, 28 * u, 5 * u, 0, Math.PI, 0);
+    ctx.lineTo(28 * u, -12 * u);
+    ctx.ellipse(0, -12 * u, 28 * u, 4 * u, 0, 0, Math.PI, true);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#ef5a6f';
+    ctx.lineWidth = 1.5 * u;
+    ctx.beginPath();
+    ctx.ellipse(0, -13.5 * u, 28 * u, 4.5 * u, 0, Math.PI * 1.05, Math.PI * 1.95);
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    const flap = Math.sin(this.t * 6) * 2 * u;
+    ctx.beginPath();
+    ctx.ellipse(28 * u, -15 * u, 4 * u, 3 * u, 0, 0, Math.PI * 2);
+    ctx.moveTo(30 * u, -15 * u);
+    ctx.lineTo(39 * u, -21 * u + flap);
+    ctx.lineTo(37 * u, -12 * u + flap);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  /** 着がえの帽子・かざり（頭の中心が原点） */
+  private hat(ctx: CanvasRenderingContext2D, u: number) {
+    ctx.save();
+    ctx.lineWidth = 1.3 * u;
+    switch (HAT) {
+      case 'chef': {
+        // コック帽：ふくらんだ上と、帯
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#c9c9c9';
+        ctx.beginPath();
+        ctx.arc(-11 * u, -33 * u, 10 * u, 0, Math.PI * 2);
+        ctx.arc(0, -38 * u, 12 * u, 0, Math.PI * 2);
+        ctx.arc(11 * u, -33 * u, 10 * u, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(-11 * u, -33 * u, 10 * u, Math.PI * 0.75, Math.PI * 1.6);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -38 * u, 12 * u, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(11 * u, -33 * u, 10 * u, Math.PI * 1.4, Math.PI * 0.25);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.roundRect(-17 * u, -27 * u, 34 * u, 10 * u, 3 * u);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'leaf': {
+        // 頭の上に葉っぱ一枚
+        ctx.translate(2 * u, -24 * u);
+        ctx.rotate(-0.35 + Math.sin(this.t * 2) * 0.06);
+        ctx.fillStyle = '#5cbf5a';
+        ctx.strokeStyle = '#2f7d33';
+        ctx.beginPath();
+        ctx.moveTo(0, 2 * u);
+        ctx.quadraticCurveTo(-11 * u, -8 * u, 0, -20 * u);
+        ctx.quadraticCurveTo(11 * u, -8 * u, 0, 2 * u);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(0, 4 * u);
+        ctx.lineTo(0, -16 * u);
+        ctx.stroke();
+        break;
+      }
+      case 'beanie': {
+        // ニット帽：しましまと、ぼんぼり
+        ctx.fillStyle = '#ef5a6f';
+        ctx.strokeStyle = '#b8344a';
+        ctx.beginPath();
+        ctx.ellipse(0, -14 * u, 26 * u, 15 * u, 0, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.roundRect(-27 * u, -17 * u, 54 * u, 8 * u, 4 * u);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -31 * u, 6 * u, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'flower': {
+        // はちまきの上に、さくらの花
+        this.hachimaki(ctx, u);
+        ctx.translate(-17 * u, -20 * u);
+        ctx.fillStyle = '#ffb3cf';
+        ctx.strokeStyle = '#e57aa0';
+        for (let i = 0; i < 5; i++) {
+          ctx.save();
+          ctx.rotate((i * Math.PI * 2) / 5 + Math.sin(this.t * 1.5) * 0.05);
+          ctx.beginPath();
+          ctx.ellipse(0, -5 * u, 3.4 * u, 5 * u, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.fillStyle = '#ffd21a';
+        ctx.beginPath();
+        ctx.arc(0, 0, 2.4 * u, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'crown': {
+        // 金のおうかん
+        ctx.fillStyle = '#ffcf2e';
+        ctx.strokeStyle = '#b8860b';
+        ctx.beginPath();
+        ctx.moveTo(-15 * u, -18 * u);
+        ctx.lineTo(-17 * u, -36 * u);
+        ctx.lineTo(-8 * u, -27 * u);
+        ctx.lineTo(0, -40 * u);
+        ctx.lineTo(8 * u, -27 * u);
+        ctx.lineTo(17 * u, -36 * u);
+        ctx.lineTo(15 * u, -18 * u);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ef3b55';
+        for (const [cx, cy] of [
+          [0, -24],
+          [-9, -22],
+          [9, -22],
+        ]) {
+          ctx.beginPath();
+          ctx.arc(cx * u, cy * u, 2.2 * u, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+    }
+    ctx.restore();
   }
 
   /** 腕：体より少し濃い色＋輪郭線で、体と重なっても形が分かるように */

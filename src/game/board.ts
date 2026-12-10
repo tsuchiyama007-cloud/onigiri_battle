@@ -11,6 +11,7 @@ import {
   applyGravity,
   findClear,
   findSpecialClear,
+  findGroups,
   scoreClear,
   ClearResult,
   FallMove,
@@ -94,6 +95,8 @@ export class Board {
   softDrop = false;
   /** 出てくる具の種類数（3〜5）。レベルで増える */
   flavorCount = 3;
+  /** 使う具の番号（色しばり用）。null なら 0 から順に */
+  flavorSet: number[] | null = null;
   private fallTimer = 0;
   private lockTimer = 0;
   private lockResets = 0;
@@ -120,11 +123,38 @@ export class Board {
     this.order = this.makeOrder();
   }
 
-  start() {
+  start(garbageRows = 0) {
     this.grid = newGrid();
+    if (garbageRows > 0) this.fillGarbageRows(garbageRows);
     this.order = this.makeOrder();
     this.queue = [this.randomPiece(), this.randomPiece()];
     this.spawn();
+  }
+
+  /** 下から n 段をこげで埋める（ところどころに具をまぜて、崩すきっかけを作る） */
+  private fillGarbageRows(n: number) {
+    const rows = Math.min(n, ROWS - 4);
+    for (let r = ROWS - rows; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const mix = this.orderRng() < 0.3;
+        const set = this.flavorSet;
+        const f = set && set.length ? set[Math.floor(this.orderRng() * set.length)] : Math.floor(this.orderRng() * this.flavorCount);
+        this.grid[idx(r, c)] = mix ? f : GARBAGE;
+      }
+    }
+    // 最初から消えてしまう組み合わせは、こげに置きかえる
+    for (let guard = 0; guard < 20; guard++) {
+      const groups = findGroups(this.grid);
+      if (!groups.length) break;
+      for (const g of groups) this.grid[g[0]] = GARBAGE;
+    }
+  }
+
+  /** 盤面に残っているこげの数 */
+  garbageCount(): number {
+    let n = 0;
+    for (let i = 0; i < this.grid.length; i++) if (this.grid[i] === GARBAGE) n++;
+    return n;
   }
 
   get dead() {
@@ -140,12 +170,16 @@ export class Board {
     // 乱数は常に2回引く（種類数が違っても両者の並びがずれないように）
     const x = this.rng();
     const y = this.rng();
+    const set = this.flavorSet;
+    if (set && set.length) return { kind: 'pair', a: set[Math.floor(x * set.length)], b: set[Math.floor(y * set.length)] };
     return { kind: 'pair', a: Math.floor(x * n), b: Math.floor(y * n) };
   }
 
   private makeOrder(): Order {
     const need = Math.min(18, 8 + this.ordersDone * 2);
-    return { flavor: Math.floor(this.orderRng() * this.flavorCount), need, have: 0 };
+    const set = this.flavorSet;
+    const r = this.orderRng();
+    return { flavor: set && set.length ? set[Math.floor(r * set.length)] : Math.floor(r * this.flavorCount), need, have: 0 };
   }
 
   activeCells(p: Active | null = this.active): { r: number; c: number; v: number; dr: number; dc: number }[] {
